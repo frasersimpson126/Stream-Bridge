@@ -421,11 +421,6 @@
     return label + " request failed (network/timeout)";
   }
 
-  function clearCaches() {
-    manifestCache = {};
-    preparedQueueMatches = {};
-  }
-
   // ---------------------------------------------------------------------------
   // Track matching
   // ---------------------------------------------------------------------------
@@ -1287,11 +1282,6 @@
       if (!event) return;
       var key = text(event.key);
       if (event.pressed) {
-        if (key === "clear_cache") {
-          clearCaches();
-          notify("Stream Bridge: cache cleared.");
-          return;
-        }
         var test = key.match(/^addon_(\d+)_test$/);
         var index = test ? Number(test[1]) : 0;
         if (index >= 1 && index <= ADDON_COUNT) {
@@ -1300,7 +1290,10 @@
         return;
       }
       // A changed URL or switch: forget what was cached for the old value.
-      if (/^addon_\d+_(?:url|enabled)$/.test(key)) clearCaches();
+      if (/^addon_\d+_(?:url|enabled)$/.test(key)) {
+        manifestCache = {};
+        preparedQueueMatches = {};
+      }
     });
   } catch (ignored) {
     try { myspoti.log("Stream Bridge: settings events are not available in this app."); } catch (ignoredLog) {}
