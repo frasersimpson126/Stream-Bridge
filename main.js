@@ -91,7 +91,7 @@
 
   function requestJson(url, timeoutMs) {
     try {
-      var response = myspoti.http.get(url, { timeout: timeoutMs || REQUEST_TIMEOUT_MS });
+      var response = myspoti.http.get(url, { timeout: timeoutMs || REQUEST_TIMEOUT_MS, headers: { "Accept": "application/json", "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36" } });
       if (!response) {
         return { ok: false, status: 0, error: "no-response", data: null, headers: {} };
       }
