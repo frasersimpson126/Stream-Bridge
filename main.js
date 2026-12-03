@@ -712,13 +712,13 @@
 
     var resolved = null;
     if (normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
-      resolved = resolveByIsrc(base, track, manifest);
+      resolved = resolveByIsrc(base, track, manifest, deadline);
     }
     if (!resolved && hasResource(manifest.resources, "resolve")) {
-      resolved = resolveByIdentity(base, track, manifest);
+      resolved = resolveByIdentity(base, track, manifest, deadline);
     }
     if (!resolved && hasResource(manifest.resources, "search")) {
-      resolved = resolveBySearch(base, track);
+      resolved = resolveBySearch(base, track, deadline);
     }
     if (!resolved) return null;
     var matchedByIsrc = !!(normaliseIsrc(track.isrc) &&
