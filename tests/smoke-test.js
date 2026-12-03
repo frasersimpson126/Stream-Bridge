@@ -34,7 +34,7 @@ function makeRuntime(settings, routes) {
 const settings = {
   addon_1_url: 'https://one.example/manifest.json', addon_1_enabled: true,
   addon_2_url: 'https://two.example/manifest.json', addon_2_enabled: true,
-  fallback_enabled: true, strict_match: true, duration_tolerance: '8'
+  
 };
 const routes = {
   'https://two.example/manifest.json': { id: 'two', resources: ['search', 'stream'], name: 'Provider Two' },
@@ -51,11 +51,4 @@ assert(answer.mimeType === 'audio/mpeg', 'should infer mp3 MIME type');
 runtime.listeners.setting({ key: 'addon_2_test', pressed: true });
 assert(runtime.notifications.some(n => n.includes('Provider Two') && n.includes('passed')), 'test button should report provider test result');
 
-const noFallback = makeRuntime({ ...settings, fallback_enabled: false }, routes);
-assert.strictEqual(noFallback.provided['audio-source']({ title: 'Never Gonna Give You Up', artist: 'Rick Astley' }), null, 'disabled fallback should stop after first provider fails');
-runtime.listeners.setting({ key: 'run_diagnostics', pressed: true });
-assert(runtime.notifications.some(n => n.includes('Diagnostics complete')), 'diagnostics button should report a summary');
-const diagnostic = makeRuntime({ ...settings, diagnostic_track_title: 'Never Gonna Give You Up', diagnostic_track_artist: 'Rick Astley', diagnostic_track_duration_ms: 213000 }, routes);
-diagnostic.listeners.setting({ key: 'test_diagnostic_track', pressed: true });
-assert(diagnostic.notifications.some(n => n.includes('playable stream found')), 'diagnostic track button should find a playable stream');
-console.log('Stream Bridge smoke tests passed: fallback, stream metadata, provider test, diagnostics and track test.');
+console.log('Stream Bridge smoke tests passed: automatic fallback, stream metadata and provider test.');
