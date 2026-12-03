@@ -1,8 +1,8 @@
 {
   "id": "io.github.frasersimpson126.streambridge",
   "name": "Stream Bridge",
-  "version": "1.3.0",
-  "versionCode": 4,
+  "version": "1.4.0",
+  "versionCode": 5,
   "apiVersion": 1,
   "author": "Fraser Simpson",
   "description": "Stream and download tracks through Eclipse Music add-ons",
@@ -23,6 +23,10 @@
       "why": "Lets you configure"
     },
     {
+      "name": "playback.events",
+      "why": "Prepares upcoming queue tracks automatically."
+    },
+    {
       "name": "notify",
       "why": "Reports test."
     },
@@ -32,133 +36,15 @@
     }
   ],
   "settings": [
-    {
-      "key": "addon_1_url",
-      "type": "secret",
-      "label": "Add-on 1 URL",
-      "description": "Eclipse add-on manifest URL, including any token path. Example: https://host.example/token/manifest.json",
-      "default": ""
-    },
-    {
-      "key": "addon_1_enabled",
-      "type": "toggle",
-      "label": "Enable add-on 1",
-      "description": "Include this add-on in the playback fallback order.",
-      "default": true
-    },
-    {
-      "key": "addon_1_test",
-      "type": "button",
-      "label": "Test add-on 1",
-      "description": "Checks the manifest and performs a sample search. No audio is played."
-    },
-    {
-      "key": "addon_2_url",
-      "type": "secret",
-      "label": "Add-on 2 URL",
-      "description": "Eclipse add-on manifest URL, including any token path. Example: https://host.example/token/manifest.json",
-      "default": ""
-    },
-    {
-      "key": "addon_2_enabled",
-      "type": "toggle",
-      "label": "Enable add-on 2",
-      "description": "Include this add-on in the playback fallback order.",
-      "default": true
-    },
-    {
-      "key": "addon_2_test",
-      "type": "button",
-      "label": "Test add-on 2",
-      "description": "Checks the manifest and performs a sample search. No audio is played."
-    },
-    {
-      "key": "addon_3_url",
-      "type": "secret",
-      "label": "Add-on 3 URL",
-      "description": "Eclipse add-on manifest URL, including any token path. Example: https://host.example/token/manifest.json",
-      "default": ""
-    },
-    {
-      "key": "addon_3_enabled",
-      "type": "toggle",
-      "label": "Enable add-on 3",
-      "description": "Include this add-on in the playback fallback order.",
-      "default": true
-    },
-    {
-      "key": "addon_3_test",
-      "type": "button",
-      "label": "Test add-on 3",
-      "description": "Checks the manifest and performs a sample search. No audio is played."
-    },
-    {
-      "key": "fallback_enabled",
-      "type": "toggle",
-      "label": "Try the next add-on on failure",
-      "description": "When enabled, continue down the configured add-on list if a provider is offline, has no match, or cannot return a playable stream.",
-      "default": true
-    },
-    {
-      "key": "strict_match",
-      "type": "toggle",
-      "label": "Strict track matching",
-      "description": "Require exact normalised title and artist matches. Disable only if your add-ons use inconsistent metadata.",
-      "default": true
-    },
-    {
-      "key": "duration_tolerance",
-      "type": "choice",
-      "label": "Duration tolerance",
-      "description": "Maximum duration difference accepted when both sides provide a duration.",
-      "options": [
-        "5",
-        "8",
-        "12",
-        "20"
-      ],
-      "default": "8"
-    },
-    {
-      "key": "diagnostic_track_title",
-      "type": "text",
-      "label": "Diagnostic track title",
-      "description": "Track title used for the playback diagnostic.",
-      "default": "Never Gonna Give You Up"
-    },
-    {
-      "key": "diagnostic_track_artist",
-      "type": "text",
-      "label": "Diagnostic track artist",
-      "description": "Track artist used for the playback diagnostic.",
-      "default": "Rick Astley"
-    },
-    {
-      "key": "diagnostic_track_isrc",
-      "type": "text",
-      "label": "Diagnostic track ISRC (optional)",
-      "description": "Optional ISRC for exact recording matching.",
-      "default": ""
-    },
-    {
-      "key": "diagnostic_track_duration_ms",
-      "type": "number",
-      "label": "Diagnostic track duration (ms)",
-      "description": "Optional duration in milliseconds. Use 0 if unknown.",
-      "default": 0
-    },
-    {
-      "key": "run_diagnostics",
-      "type": "button",
-      "label": "Run diagnostics",
-      "description": "Check each enabled provider's manifest and search endpoint, and test the configured track."
-    },
-    {
-      "key": "test_diagnostic_track",
-      "type": "button",
-      "label": "Test diagnostic track",
-      "description": "Try to resolve the configured track to a playable stream using provider fallback order."
-    }
+    {"key":"addon_1_url","type":"secret","label":"Add-on 1 URL","description":"Eclipse add-on manifest URL, including any token path.","default":""},
+    {"key":"addon_1_enabled","type":"toggle","label":"Enable add-on 1","description":"Include this add-on in automatic fallback order.","default":true},
+    {"key":"addon_1_test","type":"button","label":"Test add-on 1","description":"Tests the connection up to three times."},
+    {"key":"addon_2_url","type":"secret","label":"Add-on 2 URL","description":"Eclipse add-on manifest URL, including any token path.","default":""},
+    {"key":"addon_2_enabled","type":"toggle","label":"Enable add-on 2","description":"Include this add-on in automatic fallback order.","default":true},
+    {"key":"addon_2_test","type":"button","label":"Test add-on 2","description":"Tests the connection up to three times."},
+    {"key":"addon_3_url","type":"secret","label":"Add-on 3 URL","description":"Eclipse add-on manifest URL, including any token path.","default":""},
+    {"key":"addon_3_enabled","type":"toggle","label":"Enable add-on 3","description":"Include this add-on in automatic fallback order.","default":true},
+    {"key":"addon_3_test","type":"button","label":"Test add-on 3","description":"Tests the connection up to three times."}
   ],
   "tags": [
     "eclipse",
