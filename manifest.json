@@ -1,8 +1,8 @@
 {
   "id": "io.github.frasersimpson126.streambridge",
   "name": "Stream Bridge",
-  "version": "1.6.6",
-  "versionCode": 13,
+  "version": "1.6.7",
+  "versionCode": 14,
   "apiVersion": 1,
   "author": "Fraser Simpson",
   "description": "Stream and download tracks through Eclipse Music add-ons",
@@ -94,6 +94,46 @@
       "key": "addon_3_test",
       "type": "button",
       "label": "Test add-on 3",
+      "description": "Tests the connection up to three times."
+    },
+    {
+      "key": "addon_4_url",
+      "type": "secret",
+      "label": "Add-on 4 URL",
+      "description": "Eclipse add-on manifest URL, including any token path.",
+      "default": ""
+    },
+    {
+      "key": "addon_4_enabled",
+      "type": "toggle",
+      "label": "Enable add-on 4",
+      "description": "Include this add-on in automatic fallback order.",
+      "default": true
+    },
+    {
+      "key": "addon_4_test",
+      "type": "button",
+      "label": "Test add-on 4",
+      "description": "Tests the connection up to three times."
+    },
+    {
+      "key": "addon_5_url",
+      "type": "secret",
+      "label": "Add-on 5 URL",
+      "description": "Eclipse add-on manifest URL, including any token path.",
+      "default": ""
+    },
+    {
+      "key": "addon_5_enabled",
+      "type": "toggle",
+      "label": "Enable add-on 5",
+      "description": "Include this add-on in automatic fallback order.",
+      "default": true
+    },
+    {
+      "key": "addon_5_test",
+      "type": "button",
+      "label": "Test add-on 5",
       "description": "Tests the connection up to three times."
     }
   ],
