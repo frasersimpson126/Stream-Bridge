@@ -1,23 +1,25 @@
 # Stream Bridge
 
-A Revera extension that connects Eclipse Music add-ons for streaming and downloads.
+A Revera extension that connects up to three Eclipse Music add-ons for streaming and downloads.
 
 ## Features
 
-- Configure up to three add-ons.
-- Automatically try another add-on if one fails.
+- Configure up to three add-ons, each with a private HTTPS manifest URL, an enable switch and a connection test.
+- Automatically try the next enabled add-on when a provider cannot resolve or stream a track.
+- Match recordings using ISRC, artist and title, with cleaned metadata and guarded fuzzy matching as fallbacks.
+- Prefer cached catalogue matches where available.
+- Automatically prepare up to five upcoming queue tracks to warm provider caches.
 - Stream and download supported audio formats.
-- Test connections and run diagnostics.
-- Configure matching and fallback options.
 
 ## Setup
 
 1. Install the extension in Revera.
 2. Open its settings.
-3. Paste each add-on's HTTPS `manifest.json` URL.
-4. Test the connection and enable the add-ons you want to use.
+3. Paste each add-on's HTTPS `manifest.json` URL into an add-on URL field.
+4. Enable the add-ons you want to use.
+5. Test each configured connection.
 
-Add-ons are tried in settings order. Keep fallback enabled to move to the next add-on when needed.
+Enabled add-ons are tried in settings order. Provider fallback is automatic; there is no separate fallback setting. Queue preparation is automatic and does not require a separate add-on or setting.
 
 ## Documentation
 
