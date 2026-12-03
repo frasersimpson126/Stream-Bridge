@@ -23,48 +23,6 @@
   }
 
   var addonQueryByBase = {};
-  var addonQualityByBase = {};
-
-  function qualityOptionValue(option) {
-    if (typeof option === "string" || typeof option === "number") return text(option);
-    if (!option || typeof option !== "object") return "";
-    return text(option.value || option.id || option.key || option.name || option.label);
-  }
-
-  function qualityRank(value) {
-    var quality = text(value).toUpperCase().replace(/[\\s-]+/g, "_");
-    if (quality === "MAX" || quality === "HI_RES_LOSSLESS" || quality === "HIRES_LOSSLESS") return 1000;
-    if (quality === "HIRES" || quality === "HI_RES" || quality.indexOf("HIRES") === 0) return 900;
-    if (quality === "LOSSLESS" || quality.indexOf("LOSSLESS") === 0) return 800;
-    if (quality === "HIGH" || quality.indexOf("HIGH") === 0) return 600;
-    if (quality === "MEDIUM") return 400;
-    if (quality === "LOW" || quality.indexOf("LOW") === 0) return 100;
-    var numeric = quality.match(/\\d+(?:\\.\\d+)?/);
-    return numeric ? Number(numeric[0]) : -1;
-  }
-
-  function declaredAddonQuality(manifest) {
-    var settings = manifest && Array.isArray(manifest.settings) ? manifest.settings : [];
-    for (var i = 0; i < settings.length; i += 1) {
-      var item = settings[i];
-      if (!item || text(item.key).toLowerCase() !== "quality") continue;
-      var options = Array.isArray(item.options) ? item.options : [];
-      if (!options.length) return text(item.default) || null;
-      var selected = "";
-      var bestRank = -1;
-      for (var j = 0; j < options.length; j += 1) {
-        var value = qualityOptionValue(options[j]);
-        var rank = qualityRank(value);
-        if (value && rank > bestRank) {
-          selected = value;
-          bestRank = rank;
-        }
-      }
-      // For custom provider labels, assume the first declared option is highest.
-      return selected || qualityOptionValue(options[0]) || text(item.default) || null;
-    }
-    return null;
-  }
 
   function addonBase(index) {
     var raw = text(setting("addon_" + index + "_url"));
@@ -86,13 +44,6 @@
       }
     }
     var query = Object.keys(endpointParams).length ? myspoti.query(endpointParams) : "";
-    var quality = addonQualityByBase[base];
-    if (quality && path !== "/manifest.json" && path !== "/manifest") {
-      // Add quality explicitly rather than relying on the host query helper
-      // to preserve dynamically-added provider parameters.
-      var qualityPair = "quality=" + encodeURIComponent(quality);
-      query = query ? query + "&" + qualityPair : qualityPair;
-    }
     var tokenQuery = addonQueryByBase[base] || "";
     if (tokenQuery) query = query ? query + "&" + tokenQuery : tokenQuery;
     return base + path + (query ? "?" + query : "");
@@ -163,11 +114,9 @@
   }
 
   function inspectManifest(base) {
-    addonQualityByBase[base] = null;
     var result = requestJson(addonEndpoint(base, "/manifest.json"), MANIFEST_TIMEOUT_MS);
     if (!result.ok) return { manifest: null, error: result.error || "request-error", status: result.status || 0 };
     var manifest = result.data;
-    addonQualityByBase[base] = declaredAddonQuality(manifest);
     if (!manifest || !manifest.id || !Array.isArray(manifest.resources)) {
       return { manifest: null, error: "invalid-manifest", status: result.status };
     }
@@ -798,71 +747,3 @@
     }
     var result = null;
     for (var attempt = 1; attempt <= 3; attempt++) {
-      result = requestJson(addonEndpoint(base, "/search", {
-        q: TEST_QUERY, limit: 5, type: "track"
-      }), REQUEST_TIMEOUT_MS);
-      if (result.ok) break;
-      // Retry only transient failures. A 403/404 is a provider response, not
-      // a transient connection problem, so repeating it cannot help.
-      if ([0, 408, 425, 429, 500, 502, 503, 504].indexOf(Number(result.status) || 0) < 0) break;
-    }
-    if (!result || !result.ok) {
-      notify((text(manifest.name) || ("Add-on " + index)) +
-        ": manifest OK, but " + connectionFailure("search", result) +
-        " (search endpoint; " +
-        (addonQualityByBase[base] ? "quality=" + addonQualityByBase[base] + " included." : "manifest declares no quality setting."));
-      return;
-    }
-    notify((text(manifest.name) || ("Add-on " + index)) +
-      ": connection test passed (" + trackArrays(result.data).length + " tracks returned).");
-  }
-
-  myspoti.provide("status", function () {
-    var addons = configuredAddons();
-    if (!addons.length) return { live: false, detail: "Add at least one enabled HTTPS Eclipse add-on URL in Stream Bridge settings." };
-    for (var i = 0; i < addons.length; i += 1) {
-      if (getManifest(addons[i].base)) return { live: true };
-    }
-    return { live: false, detail: "No configured Eclipse add-on is responding. Test each add-on in settings." };
-  });
-
-  myspoti.provide("download-source", function (track) {
-    try {
-      if (!track || !text(track.title) || !artistName(track)) return null;
-      var addons = configuredAddons();
-      if (!addons.length) return null;
-for (var i = 0; i < addons.length; i += 1) {
-        var files = resolveDownloadWithAddon(addons[i], track);
-        if (files && files.length) return files;
-}
-      return null;
-    } catch (error) {
-      try { myspoti.log("Stream Bridge: configured add-ons could not provide a download."); } catch (ignored) {}
-      return null;
-    }
-  });
-
-  myspoti.provide("audio-source", function (track) {
-    try {
-      if (!track || !text(track.title) || !artistName(track)) return null;
-      var addons = configuredAddons();
-      if (!addons.length) return null;
-for (var i = 0; i < addons.length; i += 1) {
-        var answer = resolveWithAddon(addons[i], track);
-        if (answer) return answer;
-}
-      return null;
-    } catch (error) {
-      try { myspoti.log("Stream Bridge: all configured add-ons failed to resolve this track."); } catch (ignored) {}
-      return null;
-    }
-  });
-
-  myspoti.on("queue", function(event) { try { prepareUpcomingQueue(event && event.next); } catch(ignored) {} });
-
-  myspoti.on("setting", function (event) {
-    if (!event || !event.pressed) return;
-    var match = text(event.key).match(/^addon_([1-3])_test$/);
-    if (match) testAddon(Number(match[1]));
-  });
-}());
