@@ -47,9 +47,9 @@
     {"key":"addon_3_test","type":"button","label":"Test add-on 3","description":"Tests the connection up to three times."},
     {
       "key": "quality",
-      "type": "select",
+      "type": "choice",
       "label": "Audio quality",
-      "help": "Requested from each provider when resolving and streaming. The provider may fall back if the selected quality is unavailable.",
+      "description": "Requested from each provider when resolving and streaming. The provider may fall back if the selected quality is unavailable.",
       "default": "HI_RES_LOSSLESS",
       "options": [
         "HI_RES_LOSSLESS",
