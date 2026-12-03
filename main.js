@@ -29,8 +29,10 @@
 
   // Whole-hook budgets. Every request inside a hook is cut to what is left of
   // its budget, so one slow add-on cannot starve the ones after it.
-  var AUDIO_NOW_BUDGET_MS = 9000;     // the song is about to play
-  var AUDIO_AHEAD_BUDGET_MS = 15000;  // the app is asking early; more time is fine
+  // The audio-source hook has a 15 s host limit. Leave a little headroom
+  // for the retry delay and the second provider pass.
+  var AUDIO_NOW_BUDGET_MS = 14500;
+  var AUDIO_AHEAD_BUDGET_MS = 14500;
   var DOWNLOAD_BUDGET_MS = 26000;     // the host stops a download hook at 30 s
   var PREFETCH_BUDGET_MS = 4000;
   var EXTRA_CANDIDATE_MIN_LEFT_MS = 6000;
@@ -1253,11 +1255,25 @@
       var addons = configuredAddons();
       if (!addons.length) return null;
       var ctx = newContext(track.ahead ? AUDIO_AHEAD_BUDGET_MS : AUDIO_NOW_BUDGET_MS);
-      for (var i = 0; i < addons.length; i += 1) {
-        if (ctx.budget.left() < 1500) { ctx.notes.push("budget"); break; }
-        var run = newRun(addons[i], ctx, subBudget(ctx.budget, providerShare(ctx.budget, addons.length - i)));
-        var answer = resolveWithAddon(run, track);
-        if (answer) return answer;
+      for (var pass = 0; pass < 2; pass += 1) {
+        if (pass === 1) {
+          // The retry delay is supported on newer hosts. Do not silently retry
+          // immediately on older hosts that lack the sleep utility.
+          if (!featureAvailable("util.sleep") ||
+              !myspoti.util || typeof myspoti.util.sleep !== "function") {
+            ctx.notes.push("retry-sleep-unavailable");
+            break;
+          }
+          if (ctx.budget.left() < 2000) { ctx.notes.push("budget"); break; }
+          myspoti.util.sleep(500);
+        }
+        for (var i = 0; i < addons.length; i += 1) {
+          if (ctx.budget.left() < 1500) { ctx.notes.push("budget"); break; }
+          var run = newRun(addons[i], ctx, subBudget(ctx.budget, providerShare(ctx.budget, addons.length - i)));
+          var answer = resolveWithAddon(run, track);
+          if (answer) return answer;
+        }
+        if (ctx.budget.left() < 1500) break;
       }
       logFailure(ctx, "no add-on could resolve this track");
       return null;
