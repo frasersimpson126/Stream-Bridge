@@ -5,10 +5,9 @@ A Revera extension that connects up to three Eclipse Music add-ons for streaming
 ## Features
 
 - Configure up to three add-ons, each with a private HTTPS manifest URL, an enable switch and a connection test.
-- Choose a global audio quality target (Hi-Res Lossless, Lossless, High or Low), forwarded to provider endpoints.
 - Automatically try the next enabled add-on when a provider cannot resolve or stream a track.
 - Follow the Eclipse add-on protocol: tokenised manifest URLs, ISRC lookup, provider `/resolve`, then search fallback.
-- Preserve stream headers, expiry metadata and audio quality details; support compatible DASH-FLAC manifests when the host supports `audio.manifest`.
+- Let each provider add-on choose its own stream quality. Preserve returned audio metadata, stream headers and expiry details; support compatible DASH-FLAC manifests when the host supports `audio.manifest`.
 - Match recordings using ISRC, artist and title, with cleaned metadata and guarded fuzzy matching as fallbacks.
 - Prefer cached catalogue matches where available.
 - Automatically prepare up to five upcoming queue tracks to warm provider caches.
