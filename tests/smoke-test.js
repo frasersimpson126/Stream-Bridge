@@ -3,7 +3,7 @@ const vm = require('vm');
 const assert = require('assert');
 const source = fs.readFileSync(require('path').join(__dirname, '..', 'main.js'), 'utf8');
 
-function makeRuntime(settings, routes) {
+function makeRuntime(settings, handler) {
   const provided = {};
   const listeners = {};
   const notifications = [];
@@ -12,14 +12,22 @@ function makeRuntime(settings, routes) {
     Date,
     encodeURIComponent,
     isFinite,
+    Object,
     myspoti: {
       settings: { get: key => settings[key] },
-      features: ['audio.expires'],
+      features: ['audio.expires', 'audio.manifest'],
       query: obj => Object.keys(obj).filter(k => obj[k] !== undefined).map(k => encodeURIComponent(k) + '=' + encodeURIComponent(obj[k])).join('&'),
+      util: { base64Encode: value => 'base64:' + value },
       http: { get(url) {
-        const value = routes[url];
-        if (!value) return { ok: false, status: 404, json: () => ({}) };
-        return { ok: true, status: 200, json: () => value };
+        const value = handler(url);
+        if (!value) return { ok: false, status: 404, headers: {}, body: '', json: () => ({}) };
+        return {
+          ok: value.status ? value.status >= 200 && value.status < 300 : true,
+          status: value.status || 200,
+          headers: value.headers || {},
+          body: value.body || '',
+          json: () => value.data
+        };
       } },
       provide: (name, fn) => { provided[name] = fn; },
       on: (name, fn) => { listeners[name] = fn; },
@@ -31,24 +39,71 @@ function makeRuntime(settings, routes) {
   return { provided, listeners, notifications, logs };
 }
 
+const requested = {
+  title: 'Never Gonna Give You Up',
+  artist: 'Rick Astley',
+  isrc: 'GBUM71029604',
+  durationMs: 213000
+};
+
 const settings = {
-  addon_1_url: 'https://one.example/manifest.json', addon_1_enabled: true,
-  addon_2_url: 'https://two.example/manifest.json', addon_2_enabled: true,
-  
+  addon_1_url: 'https://one.example/user-token/manifest.json?key=abc',
+  addon_1_enabled: true,
+  addon_2_url: 'https://two.example/manifest.json',
+  addon_2_enabled: true
 };
-const routes = {
-  'https://two.example/manifest.json': { id: 'two', resources: ['search', 'stream'], name: 'Provider Two' },
-  'https://two.example/search?q=Never%20Gonna%20Give%20You%20Up%20Rick%20Astley': { tracks: [] },
-  'https://two.example/search?q=Rick%20Astley%20Never%20Gonna%20Give%20You%20Up&limit=10&type=track': {
-    tracks: [{ id: 'track-1', title: 'Never Gonna Give You Up', artist: 'Rick Astley', duration: 213, format: 'mp3' }]
-  },
-  'https://two.example/stream/track-1': { url: 'https://cdn.example/audio.mp3', format: 'mp3', quality: '320kbps' }
+
+const routes = url => {
+  if (url === 'https://one.example/user-token/manifest.json?key=abc') {
+    return { data: { id: 'one', name: 'Resolver Provider', resources: ['stream', 'resolve'] } };
+  }
+  if (url.startsWith('https://one.example/user-token/resolve?') && url.includes('key=abc')) {
+    return { data: { item: { id: 'resolved-1', type: 'track', isrc: 'GBUM71029604' } } };
+  }
+  if (url === 'https://one.example/user-token/stream/resolved-1?key=abc') {
+    return { data: {
+      url: 'https://cdn.example/audio.flac',
+      format: 'flac',
+      codec: 'flac',
+      bitDepth: 16,
+      sampleRate: 44100,
+      headers: { Referer: 'https://provider.example/' },
+      expiresAt: Math.floor(Date.now() / 1000) + 300
+    } };
+  }
+  if (url === 'https://two.example/manifest.json') {
+    return { data: { id: 'two', resources: ['search', 'stream'], name: 'Provider Two' } };
+  }
+  if (url.startsWith('https://two.example/search?')) {
+    return { data: { tracks: [{ id: 'track-2', title: requested.title, artist: requested.artist, duration: 213, format: 'mp3' }] } };
+  }
+  if (url === 'https://two.example/stream/track-2') {
+    return { data: { url: 'https://cdn.example/audio.mp3', format: 'mp3', quality: '320kbps' } };
+  }
+  return null;
 };
+
 const runtime = makeRuntime(settings, routes);
-const answer = runtime.provided['audio-source']({ title: 'Never Gonna Give You Up', artist: 'Rick Astley', durationMs: 213000 });
-assert(answer && answer.url === 'https://cdn.example/audio.mp3', 'should fall through from provider 1 to provider 2');
-assert(answer.mimeType === 'audio/mpeg', 'should infer mp3 MIME type');
+const resolved = runtime.provided['audio-source'](requested);
+assert(resolved && resolved.url === 'https://cdn.example/audio.flac', 'should resolve through a tokenised /resolve-only addon');
+assert(resolved.headers && resolved.headers.Referer, 'should pass stream headers through');
+assert(resolved.codec === 'flac' && resolved.mimeType === 'audio/flac', 'should preserve audio metadata');
+assert(resolved.expiresInMs > 0, 'should convert expiresAt to expiresInMs');
 runtime.listeners.setting({ key: 'addon_2_test', pressed: true });
 assert(runtime.notifications.some(n => n.includes('Provider Two') && n.includes('passed')), 'test button should report provider test result');
 
-console.log('Stream Bridge smoke tests passed: automatic fallback, stream metadata and provider test.');
+const dashSettings = { addon_1_url: 'https://dash.example/manifest.json', addon_1_enabled: true };
+const mpd = '<MPD><Period><AdaptationSet><Representation codecs="fLaC"><SegmentTemplate initialization="https://cdn.example/init.mp4" media="https://cdn.example/$Number$.m4s"><SegmentTimeline><S d="1000" r="1"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>';
+const dashRuntime = makeRuntime(dashSettings, url => {
+  if (url === 'https://dash.example/manifest.json') return { data: { id: 'dash', resources: ['search', 'stream'] } };
+  if (url.startsWith('https://dash.example/search?')) return { data: { tracks: [{ id: 'dash-track', title: requested.title, artist: requested.artist, duration: 213, format: 'flac' }] } };
+  if (url === 'https://dash.example/stream/dash-track') return { data: {
+    url: 'https://dash.example/audio.mpd', manifest: 'dash', format: 'flac', codec: 'flac', container: 'fmp4'
+  } };
+  if (url === 'https://dash.example/audio.mpd') return { body: mpd };
+  return null;
+});
+const dashAnswer = dashRuntime.provided['audio-source'](requested);
+assert(dashAnswer && dashAnswer.manifest === 'base64:' + mpd, 'should convert supported DASH-FLAC MPD into the host audio.manifest response');
+
+console.log('Stream Bridge smoke tests passed: tokenised URLs, resolver-first matching, stream headers, expiry, search fallback and DASH-FLAC.');
