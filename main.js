@@ -466,8 +466,8 @@
     return !!(myspoti.features && myspoti.features.indexOf(name) !== -1);
   }
 
-  function fetchDashFlacManifest(stream) {
-    if (!stream || !featureAvailable("audio.manifest") ||
+  function fetchDashFlacManifest(stream, forPlayback) {
+    if (!stream || (forPlayback && !featureAvailable("audio.manifest")) ||
         text(stream.manifest).toLowerCase() !== "dash") return null;
     var codec = text(stream.codec || stream.format).toLowerCase();
     var container = text(stream.container).toLowerCase();
@@ -493,7 +493,7 @@
     if (!stream) return null;
     var manifestType = text(stream.manifest).toLowerCase();
     if (manifestType === "dash") {
-      var encodedManifest = fetchDashFlacManifest(stream);
+      var encodedManifest = fetchDashFlacManifest(stream, true);
       if (!encodedManifest) return null;
       var dashAnswer = { manifest: encodedManifest, mimeType: "audio/flac" };
       var dashDuration = durationMs(requested);
