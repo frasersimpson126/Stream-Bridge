@@ -6,6 +6,8 @@ A Revera extension that connects up to three Eclipse Music add-ons for streaming
 
 - Configure up to three add-ons, each with a private HTTPS manifest URL, an enable switch and a connection test.
 - Automatically try the next enabled add-on when a provider cannot resolve or stream a track.
+- Follow the Eclipse add-on protocol: tokenised manifest URLs, ISRC lookup, provider `/resolve`, then search fallback.
+- Preserve stream headers, expiry metadata and audio quality details; support compatible DASH-FLAC manifests when the host supports `audio.manifest`.
 - Match recordings using ISRC, artist and title, with cleaned metadata and guarded fuzzy matching as fallbacks.
 - Prefer cached catalogue matches where available.
 - Automatically prepare up to five upcoming queue tracks to warm provider caches.
@@ -25,3 +27,8 @@ Enabled add-ons are tried in settings order. Provider fallback is automatic; the
 
 - [Revera extension API](https://github.com/kota-zo/myspoti/blob/main/docs/extensions/API.md)
 - [Eclipse Music add-on guide](https://eclipsemusic.app/docs)
+
+
+## Compatibility notes
+
+Stream Bridge uses the documented Eclipse add-on endpoints and resource declarations. Add-ons that provide a direct HTTPS stream URL are supported; compatible DASH-FLAC streams are converted to the Revera audio-manifest format. HLS manifests, encrypted streams, non-FLAC DASH layouts, and add-ons that require Eclipse-only access tokens cannot be translated automatically by this extension.
