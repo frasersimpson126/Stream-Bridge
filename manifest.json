@@ -1,8 +1,8 @@
 {
   "id": "io.github.frasersimpson126.streambridge",
   "name": "Stream Bridge",
-  "version": "1.5.0",
-  "versionCode": 6,
+  "version": "1.6.0",
+  "versionCode": 7,
   "apiVersion": 1,
   "author": "Fraser Simpson",
   "description": "Stream and download tracks through Eclipse Music add-ons",
@@ -44,7 +44,20 @@
     {"key":"addon_2_test","type":"button","label":"Test add-on 2","description":"Tests the connection up to three times."},
     {"key":"addon_3_url","type":"secret","label":"Add-on 3 URL","description":"Eclipse add-on manifest URL, including any token path.","default":""},
     {"key":"addon_3_enabled","type":"toggle","label":"Enable add-on 3","description":"Include this add-on in automatic fallback order.","default":true},
-    {"key":"addon_3_test","type":"button","label":"Test add-on 3","description":"Tests the connection up to three times."}
+    {"key":"addon_3_test","type":"button","label":"Test add-on 3","description":"Tests the connection up to three times."},
+    {
+      "key": "quality",
+      "type": "select",
+      "label": "Audio quality",
+      "help": "Requested from each provider when resolving and streaming. The provider may fall back if the selected quality is unavailable.",
+      "default": "HI_RES_LOSSLESS",
+      "options": [
+        { "value": "HI_RES_LOSSLESS", "label": "Hi-Res Lossless" },
+        { "value": "LOSSLESS", "label": "Lossless" },
+        { "value": "HIGH", "label": "High" },
+        { "value": "LOW", "label": "Low" }
+      ]
+    }
   ],
   "tags": [
     "eclipse",
