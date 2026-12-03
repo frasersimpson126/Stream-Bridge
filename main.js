@@ -471,32 +471,39 @@
         text(stream.manifest).toLowerCase() !== "dash") return null;
     var codec = text(stream.codec || stream.format).toLowerCase();
     var container = text(stream.container).toLowerCase();
-    if (codec !== "flac" || container !== "fmp4") return null;
-    if (!isWebAudioUrl(stream.url)) return null;
+    if (codec !== "flac" || container !== "fmp4" || !isWebAudioUrl(stream.url)) return null;
     try {
       var response = myspoti.http.get(text(stream.url), { timeout: STREAM_TIMEOUT_MS });
       if (!response || !response.ok || typeof response.body !== "string") return null;
       var mpd = response.body;
       if (!mpd || mpd.length > 1024 * 1024) return null;
-      if (!/<SegmentTemplate\\b/i.test(mpd) || !/<SegmentTimeline\\b/i.test(mpd) ||
+      if (!/<SegmentTemplate\b/i.test(mpd) || !/<SegmentTimeline\b/i.test(mpd) ||
           mpd.indexOf("$Number$") < 0) return null;
-      var template = mpd.match(/<SegmentTemplate\\b[^>]*>/i);
+      var template = mpd.match(/<SegmentTemplate\b[^>]*>/i);
       if (!template) return null;
       var init = template[0].match(/initialization=["']([^"']+)["']/i);
       var media = template[0].match(/media=["']([^"']+)["']/i);
-      if (!init || !media || !/^https:\\/\\//i.test(init[1]) || !/^https:\\/\\//i.test(media[1])) return null;
+      if (!init || !media || !/^https:\/\//i.test(init[1]) || !/^https:\/\//i.test(media[1])) return null;
       if (!myspoti.util || typeof myspoti.util.base64Encode !== "function") return null;
       return myspoti.util.base64Encode(mpd);
     } catch (ignored) { return null; }
   }
 
   function audioAnswer(requested, stream, fallbackFormat) {
-    if (!stream || !isWebAudioUrl(stream.url)) return null;
-    if (/\.(m3u8|mpd)(?:[?#]|$)/i.test(text(stream.url))) return null;
-
-    // Orpheon's audio-source hook accepts a URL, not Eclipse HLS/DASH manifests.
-    // Its special audio.manifest response is a different DASH-FLAC format.
-    if (stream.manifest && String(stream.manifest).toLowerCase() !== "none") return null;
+    if (!stream) return null;
+    var manifestType = text(stream.manifest).toLowerCase();
+    if (manifestType === "dash") {
+      var encodedManifest = fetchDashFlacManifest(stream);
+      if (!encodedManifest) return null;
+      var dashAnswer = { manifest: encodedManifest, mimeType: "audio/flac" };
+      var dashDuration = durationMs(requested);
+      if (dashDuration > 0) dashAnswer.durationMs = Math.round(dashDuration);
+      var dashHeaders = copyStreamHeaders(stream.headers);
+      if (Object.keys(dashHeaders).length) dashAnswer.headers = dashHeaders;
+      return dashAnswer;
+    }
+    if (!isWebAudioUrl(stream.url) || /\.(m3u8|mpd)(?:[?#]|$)/i.test(text(stream.url))) return null;
+    if (manifestType && manifestType !== "none") return null;
 
     var answer = { url: text(stream.url) };
     var headers = copyStreamHeaders(stream.headers);
@@ -512,8 +519,6 @@
     if (!codec && (format === "mp3" || format === "flac" || format === "aac")) codec = format;
     var mimeType = mimeFor(format, codec, container);
     if (mimeType && !answer.mimeType) answer.mimeType = mimeType;
-
-    // Do not claim that an M4A container is a particular codec (AAC vs ALAC).
     if (/^(flac|aac|he-aac|alac|mp3|opus|vorbis|eac3_joc)$/.test(codec)) answer.codec = codec;
     var bitDepth = Number(stream.bitDepth);
     if (isFinite(bitDepth) && bitDepth >= 8 && bitDepth <= 32) answer.bitDepth = bitDepth;
@@ -627,35 +632,30 @@
   }
 
   function downloadAnswer(track, stream, fallbackFormat, isrcMatched) {
-    if (!stream || !isWebAudioUrl(stream.url)) return null;
-    if (stream.manifest && String(stream.manifest).toLowerCase() !== "none") return null;
-    if (/\.(m3u8|mpd)(?:[?#]|$)/i.test(text(stream.url))) return null;
+    if (!stream) return null;
+    var manifestType = text(stream.manifest).toLowerCase();
+    if (manifestType === "dash") {
+      var encodedManifest = fetchDashFlacManifest(stream);
+      if (!encodedManifest) return null;
+      var dashFile = { format: "dash-flac", manifest: encodedManifest, provider: "Eclipse Music" };
+      var dashHeaders = copyStreamHeaders(stream.headers);
+      if (Object.keys(dashHeaders).length) dashFile.headers = dashHeaders;
+      if (isrcMatched) dashFile.isrcMatched = true;
+      return dashFile;
+    }
+    if (!isWebAudioUrl(stream.url) || /\.(m3u8|mpd)(?:[?#]|$)/i.test(text(stream.url))) return null;
+    if (manifestType && manifestType !== "none") return null;
 
     var format = text(stream.format || fallbackFormat).toLowerCase();
     if (format === "mp4" || format === "aac" || format === "alac") format = "m4a";
     if (format !== "flac" && format !== "m4a" && format !== "mp3") return null;
-
-    var file = {
-      url: text(stream.url),
-      format: format,
-      provider: "Eclipse Music"
-    };
+    var file = { url: text(stream.url), format: format, provider: "Eclipse Music" };
     var headers = copyStreamHeaders(stream.headers);
     if (Object.keys(headers).length) file.headers = headers;
     var bitDepth = Number(stream.bitDepth);
     if (isFinite(bitDepth) && bitDepth >= 8 && bitDepth <= 32) file.bitDepth = bitDepth;
     var sampleRate = Number(stream.sampleRate);
     if (isFinite(sampleRate) && sampleRate >= 8000 && sampleRate <= 768000) file.sampleRate = sampleRate;
-    if (stream.expiresInMs !== undefined && featureAvailable("audio.expires")) {
-      var expiryMs = Number(stream.expiresInMs);
-      if (isFinite(expiryMs)) file.expiresInMs = Math.max(0, Math.round(expiryMs));
-    } else if (stream.expiresAt !== undefined) {
-      var expiry = Number(stream.expiresAt);
-      if (isFinite(expiry) && expiry > 0) {
-        var absolute = expiry < 1000000000000 ? expiry * 1000 : expiry;
-        file.expiresAt = absolute;
-      }
-    }
     var sizeHint = Number(stream.sizeHint || stream.size);
     if (isFinite(sizeHint) && sizeHint > 0) file.sizeHint = Math.round(sizeHint);
     if (isrcMatched) file.isrcMatched = true;
