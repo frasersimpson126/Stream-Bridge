@@ -22,12 +22,41 @@
     try { return myspoti.settings.get(key); } catch (ignored) { return undefined; }
   }
 
+  var addonQueryByBase = {};
+
   function addonBase(index) {
     var raw = text(setting("addon_" + index + "_url"));
-    if (!raw || !/^https:\/\/[^/?#]+(?:\/[^?#]*)?$/i.test(raw)) return null;
-    var authority = raw.match(/^https:\/\/([^/]+)/i);
-    if (!authority || authority[1].indexOf("@") !== -1) return null;
-    return raw.replace(/\/manifest\.json$/i, "").replace(/\/+$/, "") || null;
+    if (!raw || /\s/.test(raw)) return null;
+    var match = raw.match(/^https:\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(?:#.*)?$/i);
+    if (!match || match[1].indexOf("@") !== -1) return null;
+    var path = match[2] || "";
+    path = path.replace(/\/manifest\.json$/i, "").replace(/\/manifest$/i, "").replace(/\/+$/, "");
+    var base = "https://" + match[1] + path;
+    addonQueryByBase[base] = (match[3] || "").replace(/^\?/, "");
+    return base;
+  }
+
+  function addonEndpoint(base, path, params) {
+    var query = params ? myspoti.query(params) : "";
+    var tokenQuery = addonQueryByBase[base] || "";
+    if (tokenQuery) query = query ? query + "&" + tokenQuery : tokenQuery;
+    return base + path + (query ? "?" + query : "");
+  }
+
+  function copyStreamHeaders(source) {
+    var output = {};
+    if (!source || typeof source !== "object") return output;
+    var blocked = { host: true, "content-length": true, connection: true, cookie: true, "transfer-encoding": true };
+    var count = 0;
+    for (var key in source) {
+      if (!Object.prototype.hasOwnProperty.call(source, key) || blocked[String(key).toLowerCase()]) continue;
+      if (count >= 20) break;
+      var value = text(source[key]);
+      if (!key || !value) continue;
+      output[String(key)] = value;
+      count += 1;
+    }
+    return output;
   }
 
   function addonEnabled(index) {
@@ -58,25 +87,28 @@
     try {
       var response = myspoti.http.get(url, { timeout: timeoutMs || REQUEST_TIMEOUT_MS });
       if (!response || !response.ok) {
-        return { ok: false, status: response ? response.status : 0, data: null };
+        return { ok: false, status: response ? response.status : 0, data: null, headers: response && response.headers || {} };
       }
       var payload = response.json();
       if (!payload || typeof payload !== "object") {
-        return { ok: false, status: response.status, data: null };
+        return { ok: false, status: response.status, data: null, headers: response.headers || {} };
       }
-      return { ok: true, status: response.status, data: payload };
+      return { ok: true, status: response.status, data: payload, headers: response.headers || {} };
     } catch (error) {
       // Avoid logging exception text: some add-on URLs include user tokens.
-      return { ok: false, status: 0, data: null };
+      return { ok: false, status: 0, data: null, headers: {} };
     }
   }
 
   function getManifest(base) {
-    var result = requestJson(base + "/manifest.json", MANIFEST_TIMEOUT_MS);
+    var result = requestJson(addonEndpoint(base, "/manifest.json"), MANIFEST_TIMEOUT_MS);
     if (!result.ok) return null;
     var manifest = result.data;
-    if (!manifest || !Array.isArray(manifest.resources)) return null;
-    if (!hasResource(manifest.resources, "search") || !hasResource(manifest.resources, "stream")) return null;
+    if (!manifest || !manifest.id || !Array.isArray(manifest.resources)) return null;
+    if (!hasResource(manifest.resources, "stream")) return null;
+    if (!hasResource(manifest.resources, "search") &&
+        !hasResource(manifest.resources, "resolve") &&
+        !hasResource(manifest.resources, "isrc")) return null;
     return manifest;
   }
 
@@ -213,12 +245,12 @@
   }
   
   function chooseIsrcCandidate(track, items) {
-    var wantedIsrc = cleanText(track && track.isrc).toUpperCase();
+    var wantedIsrc = normaliseIsrc(track && track.isrc);
     if (!wantedIsrc) return null;
     var matches = [];
     for (var i = 0; i < items.length; i++) {
       var item = items[i];
-      if (item && item.id && cleanText(item.isrc).toUpperCase() === wantedIsrc) {
+      if (item && item.id && normaliseIsrc(item.isrc) === wantedIsrc) {
         matches.push(item);
       }
     }
@@ -443,6 +475,9 @@
     if (stream.manifest && String(stream.manifest).toLowerCase() !== "none") return null;
 
     var answer = { url: text(stream.url) };
+    var headers = copyStreamHeaders(stream.headers);
+    if (Object.keys(headers).length) answer.headers = headers;
+    if (text(stream.mimeType)) answer.mimeType = text(stream.mimeType);
     var length = durationMs(requested);
     if (!length && Number(stream.duration) > 0) length = Number(stream.duration) * 1000;
     if (length > 0) answer.durationMs = Math.round(length);
@@ -461,7 +496,10 @@
     var sampleRate = Number(stream.sampleRate);
     if (isFinite(sampleRate) && sampleRate >= 8000 && sampleRate <= 768000) answer.sampleRate = sampleRate;
 
-    if (stream.expiresAt !== undefined && featureAvailable("audio.expires")) {
+    if (stream.expiresInMs !== undefined && featureAvailable("audio.expires")) {
+      var suppliedExpiry = Number(stream.expiresInMs);
+      if (isFinite(suppliedExpiry)) answer.expiresInMs = Math.max(0, Math.round(suppliedExpiry));
+    } else if (stream.expiresAt !== undefined && featureAvailable("audio.expires")) {
       var expiry = Number(stream.expiresAt);
       if (isFinite(expiry) && expiry > 0) {
         var expiryMs = expiry < 1000000000000 ? expiry * 1000 : expiry;
@@ -484,7 +522,7 @@
   function resolveByIsrc(base, requested, manifest) {
     var isrc = normaliseIsrc(requested.isrc);
     if (!isrc || !hasResource(manifest.resources, "isrc")) return undefined;
-    var url = base + "/resolve-isrc?" + myspoti.query({ isrc: isrc });
+    var url = addonEndpoint(base, "/resolve-isrc", { isrc: isrc });
     var result = requestJson(url, REQUEST_TIMEOUT_MS);
     if (!result.ok) return null;
     var id = text(result.data.trackId || result.data.id);
@@ -493,7 +531,7 @@
 
   function resolveByIdentity(base, requested, manifest) {
     if (!hasResource(manifest.resources, "resolve")) return undefined;
-    var url = base + "/resolve?" + myspoti.query({
+    var url = addonEndpoint(base, "/resolve", {
       isrc: normaliseIsrc(requested.isrc) || undefined,
       title: text(requested.title),
       artist: artistName(requested),
@@ -504,22 +542,24 @@
 
     var item = result.data.item;
     if (item.type && item.type !== "track") return null;
-    if (normalise(item.title) !== normalise(requested.title)) return null;
-    if (normalise(item.artist) !== normalise(artistName(requested))) return null;
     var wantedIsrc = normaliseIsrc(requested.isrc);
     var returnedIsrc = normaliseIsrc(item.isrc);
-    // Eclipse's /resolve contract is exact when an ISRC was supplied.
-    if (wantedIsrc && wantedIsrc !== returnedIsrc) return null;
+    // Eclipse specifies that a supplied ISRC is the sole identity key.
+    if (wantedIsrc) return wantedIsrc === returnedIsrc ? item : null;
+    if (normalise(item.title) !== normalise(requested.title)) return null;
+    if (normalise(item.artist) !== normalise(artistName(requested))) return null;
+    if (durationMs(requested) && candidateDurationMs(item) &&
+        Math.abs(durationMs(requested) - candidateDurationMs(item)) > 12000) return null;
     return item;
   }
 
   function resolveBySearch(base,requested){
     var query=(artistName(requested)+" "+text(requested.title)).trim();if(!query)return null;
-    var r=requestJsonRetry(base+"/search?"+myspoti.query({q:query,limit:10,type:"track"}),2200,2);if(!r.ok)return null;
+    var r=requestJsonRetry(addonEndpoint(base,"/search",{q:query,limit:10,type:"track"}),2200,2);if(!r.ok)return null;
     var items=trackArrays(r.data),match=chooseIsrcCandidate(requested,items)||chooseArtistTitleCandidate(requested,items)||chooseCleanedCandidate(requested,items);
     if(match)return match;var expanded=expandedSearchQueries(requested),combined=items.slice(0);
     for(var i=0;i<expanded.length&&i<3;i++){if(normalize(expanded[i])===normalize(query))continue;
-      var er=requestJson(base+"/search?"+myspoti.query({q:expanded[i],limit:10,type:"track"}),1000);
+      var er=requestJson(addonEndpoint(base,"/search",{q:expanded[i],limit:10,type:"track"}),1000);
       if(Number(er.status)===429)break;if(!er.ok)continue;var extra=trackArrays(er.data);
       for(var j=0;j<extra.length;j++){var dup=false;for(var k=0;k<combined.length;k++)if(text(combined[k]&&combined[k].id)===text(extra[j]&&extra[j].id)){dup=true;break;}
         if(!dup&&extra[j])combined.push(extra[j]);}
@@ -528,7 +568,7 @@
   }
 
   function fetchStream(base, trackId) {
-    var url = base + "/stream/" + encodePathSegment(trackId);
+    var url = addonEndpoint(base, "/stream/" + encodePathSegment(trackId));
     var result = requestJsonRetry(url, STREAM_TIMEOUT_MS, 2);
     return result.ok ? result.data : null;
   }
@@ -539,21 +579,24 @@
     var manifest = getManifest(base);
     if (!manifest) return null;
     if (prepared) return audioAnswer(track, fetchStream(base, prepared.id), prepared.candidate && prepared.candidate.format);
-    var isrcResolved = null;
-    if (normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
-      isrcResolved = resolveByIsrc(base, track, manifest);
-    }
     var resolved = null;
-    if (hasResource(manifest.resources, "search")) {
-      resolved = resolveBySearch(base, track);
+    // Use the provider's exact resolver before any search-based guessing.
+    if (normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
+      resolved = resolveByIsrc(base, track, manifest);
     }
-    if (!resolved && isrcResolved) resolved = isrcResolved;
     if (!resolved && hasResource(manifest.resources, "resolve")) {
       resolved = resolveByIdentity(base, track, manifest);
     }
+    if (!resolved && hasResource(manifest.resources, "search")) {
+      resolved = resolveBySearch(base, track);
+    }
     if (!resolved) return null;
     if (text(resolved.streamURL)) {
-      return audioAnswer(track, { url: resolved.streamURL, format: resolved.format }, resolved.format);
+      return audioAnswer(track, {
+        url: resolved.streamURL, format: resolved.format, headers: resolved.headers,
+        codec: resolved.codec, container: resolved.container, mimeType: resolved.mimeType,
+        expiresAt: resolved.expiresAt, expiresInMs: resolved.expiresInMs
+      }, resolved.format);
     }
     if (!text(resolved.id)) return null;
     return audioAnswer(track, fetchStream(base, resolved.id), resolved.format);
@@ -573,10 +616,22 @@
       format: format,
       provider: "Eclipse Music"
     };
+    var headers = copyStreamHeaders(stream.headers);
+    if (Object.keys(headers).length) file.headers = headers;
     var bitDepth = Number(stream.bitDepth);
     if (isFinite(bitDepth) && bitDepth >= 8 && bitDepth <= 32) file.bitDepth = bitDepth;
     var sampleRate = Number(stream.sampleRate);
     if (isFinite(sampleRate) && sampleRate >= 8000 && sampleRate <= 768000) file.sampleRate = sampleRate;
+    if (stream.expiresInMs !== undefined && featureAvailable("audio.expires")) {
+      var expiryMs = Number(stream.expiresInMs);
+      if (isFinite(expiryMs)) file.expiresInMs = Math.max(0, Math.round(expiryMs));
+    } else if (stream.expiresAt !== undefined) {
+      var expiry = Number(stream.expiresAt);
+      if (isFinite(expiry) && expiry > 0) {
+        var absolute = expiry < 1000000000000 ? expiry * 1000 : expiry;
+        file.expiresAt = absolute;
+      }
+    }
     var sizeHint = Number(stream.sizeHint || stream.size);
     if (isFinite(sizeHint) && sizeHint > 0) file.sizeHint = Math.round(sizeHint);
     if (isrcMatched) file.isrcMatched = true;
@@ -588,17 +643,15 @@
     var manifest = getManifest(base);
     if (!manifest) return null;
 
-    var isrcResolved = null;
-    if (normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
-      isrcResolved = resolveByIsrc(base, track, manifest);
-    }
     var resolved = null;
-    if (hasResource(manifest.resources, "search")) {
-      resolved = resolveBySearch(base, track);
+    if (normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
+      resolved = resolveByIsrc(base, track, manifest);
     }
-    if (!resolved && isrcResolved) resolved = isrcResolved;
     if (!resolved && hasResource(manifest.resources, "resolve")) {
       resolved = resolveByIdentity(base, track, manifest);
+    }
+    if (!resolved && hasResource(manifest.resources, "search")) {
+      resolved = resolveBySearch(base, track);
     }
     if (!resolved) return null;
     var matchedByIsrc = !!(normaliseIsrc(track.isrc) &&
@@ -606,7 +659,12 @@
 
     var stream = null;
     if (text(resolved.streamURL)) {
-      stream = { url: resolved.streamURL, format: resolved.format };
+      stream = {
+        url: resolved.streamURL, format: resolved.format, headers: resolved.headers,
+        codec: resolved.codec, container: resolved.container, mimeType: resolved.mimeType,
+        expiresAt: resolved.expiresAt, expiresInMs: resolved.expiresInMs,
+        bitDepth: resolved.bitDepth, sampleRate: resolved.sampleRate, sizeHint: resolved.sizeHint
+      };
     } else if (text(resolved.id)) {
       stream = fetchStream(base, resolved.id);
     }
@@ -617,11 +675,20 @@
   function testAddon(index) {
     var base=addonBase(index);if(!base){notify("Add-on "+index+": enter a valid HTTPS manifest URL first.");return;}
     var manifest=null,result=null;
-    for(var attempt=1;attempt<=3;attempt++){manifest=getManifest(base);
-      if(manifest&&hasResource(manifest.resources,"search")&&hasResource(manifest.resources,"stream")){
-        result=requestJson(base+"/search?"+myspoti.query({q:TEST_QUERY}),REQUEST_TIMEOUT_MS);if(result.ok)break;}
-      manifest=null;}
-    if(!manifest||!result||!result.ok){notify("Add-on "+index+": connection test failed after 3 attempts. Check URL and token.");return;}
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      manifest = getManifest(base);
+      if (manifest) {
+        if (hasResource(manifest.resources, "search")) {
+          result = requestJson(addonEndpoint(base, "/search", { q: TEST_QUERY, limit: 5, type: "track" }), REQUEST_TIMEOUT_MS);
+          if (result.ok && trackArrays(result.data).length >= 0) break;
+        } else { result = { ok: true }; break; }
+      }
+      manifest = null;
+    }
+    if (!manifest) { notify("Add-on " + index + ": manifest test failed after 3 attempts. Check URL and token."); return; }
+    if (hasResource(manifest.resources, "search") && (!result || !result.ok)) {
+      notify("Add-on " + index + ": search test failed after 3 attempts. Check the provider response."); return;
+    }
     notify((text(manifest.name)||("Add-on "+index))+": connection test passed ("+trackArrays(result.data).length+" tracks returned).");
   }
 
