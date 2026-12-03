@@ -1,8 +1,8 @@
 {
   "id": "io.github.frasersimpson126.streambridge",
   "name": "Stream Bridge",
-  "version": "1.6.1",
-  "versionCode": 8,
+  "version": "1.6.2",
+  "versionCode": 9,
   "apiVersion": 1,
   "author": "Fraser Simpson",
   "description": "Stream and download tracks through Eclipse Music add-ons",
@@ -95,19 +95,6 @@
       "type": "button",
       "label": "Test add-on 3",
       "description": "Tests the connection up to three times."
-    },
-    {
-      "key": "quality",
-      "type": "choice",
-      "label": "Audio quality",
-      "description": "Requested from each provider when resolving and streaming. The provider may fall back if the selected quality is unavailable.",
-      "default": "HI_RES_LOSSLESS",
-      "options": [
-        "HI_RES_LOSSLESS",
-        "LOSSLESS",
-        "HIGH",
-        "LOW"
-      ]
     }
   ],
   "tags": [
