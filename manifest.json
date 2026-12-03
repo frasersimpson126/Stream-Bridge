@@ -1,7 +1,7 @@
 {
   "id": "io.github.frasersimpson126.streambridge",
   "name": "Stream Bridge",
-  "version": "1.6.7",
+  "version": "1.7.0",
   "versionCode": 14,
   "apiVersion": 1,
   "author": "Fraser Simpson",
@@ -135,6 +135,12 @@
       "type": "button",
       "label": "Test add-on 5",
       "description": "Tests the connection up to three times."
+    },
+    {
+      "key": "clear_cache",
+      "type": "button",
+      "label": "Clear cache",
+      "description": "Clears cached add-on manifests and prepared queue matches."
     }
   ],
   "tags": [
