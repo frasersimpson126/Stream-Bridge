@@ -555,7 +555,7 @@
     var result = requestJson(url, REQUEST_TIMEOUT_MS);
     if (!result.ok) return null;
     var id = text(result.data.trackId || result.data.id);
-    return id ? { id: id } : null;
+    return id ? { id: id, isrc: isrc } : null;
   }
 
   function resolveByIdentity(base, requested, manifest) {
