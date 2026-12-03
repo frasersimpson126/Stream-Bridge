@@ -43,11 +43,6 @@
         if (Object.prototype.hasOwnProperty.call(params, key)) endpointParams[key] = params[key];
       }
     }
-    // Eclipse addon settings are query parameters on provider requests. Keep
-    // the manifest request clean; providers that do not use quality can ignore it.
-    if (path !== "/manifest.json") {
-      endpointParams.quality = text(setting("quality")) || "HI_RES_LOSSLESS";
-    }
     var query = Object.keys(endpointParams).length ? myspoti.query(endpointParams) : "";
     var tokenQuery = addonQueryByBase[base] || "";
     if (tokenQuery) query = query ? query + "&" + tokenQuery : tokenQuery;
@@ -739,29 +734,35 @@
   function testAddon(index) {
     var base = addonBase(index);
     if (!base) { notify("Add-on " + index + ": enter a valid HTTPS manifest URL first."); return; }
-    var manifest = null, result = null, manifestCheck = null;
-    for (var attempt = 1; attempt <= 3; attempt++) {
-      manifestCheck = inspectManifest(base);
-      manifest = manifestCheck.manifest;
-      if (!manifest) continue;
-      if (hasResource(manifest.resources, "search")) {
-        result = requestJson(addonEndpoint(base, "/search", { q: TEST_QUERY, limit: 5, type: "track" }), REQUEST_TIMEOUT_MS);
-        if (result.ok) break;
-      } else {
-        result = { ok: true, data: {} };
-        break;
-      }
-    }
+    var manifestCheck = inspectManifest(base);
+    var manifest = manifestCheck.manifest;
     if (!manifest) {
-      notify("Add-on " + index + ": " + connectionFailure("manifest", manifestCheck) + " (3 attempts).");
+      notify("Add-on " + index + ": " + connectionFailure("manifest", manifestCheck) + ".");
       return;
     }
-    if (hasResource(manifest.resources, "search") && (!result || !result.ok)) {
-      notify("Add-on " + index + ": " + connectionFailure("search", result) + " (3 attempts).");
+    if (!hasResource(manifest.resources, "search")) {
+      notify((text(manifest.name) || ("Add-on " + index)) +
+        ": manifest is valid; no search resource to test.");
+      return;
+    }
+    var result = null;
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      result = requestJson(addonEndpoint(base, "/search", {
+        q: TEST_QUERY, limit: 5, type: "track"
+      }), REQUEST_TIMEOUT_MS);
+      if (result.ok) break;
+      // Retry only transient failures. A 403/404 is a provider response, not
+      // a transient connection problem, so repeating it cannot help.
+      if ([0, 408, 425, 429, 500, 502, 503, 504].indexOf(Number(result.status) || 0) < 0) break;
+    }
+    if (!result || !result.ok) {
+      notify((text(manifest.name) || ("Add-on " + index)) +
+        ": manifest OK, but " + connectionFailure("search", result) +
+        " (search endpoint; no quality parameter sent).");
       return;
     }
     notify((text(manifest.name) || ("Add-on " + index)) +
-      ": connection test passed (" + trackArrays(result && result.data).length + " tracks returned).");
+      ": connection test passed (" + trackArrays(result.data).length + " tracks returned).");
   }
 
   myspoti.provide("status", function () {
