@@ -404,6 +404,13 @@
   
   var preparedQueueMatches = {};
 
+  function normalise(value) { return normalize(value); }
+  function normaliseIsrc(value) { return text(value).toUpperCase().replace(/[\s-]/g, ""); }
+  function durationMs(track) {
+    var value = Number(track && track.durationMs);
+    return isFinite(value) && value > 0 ? value : 0;
+  }
+
   function encodePathSegment(value) {
     return encodeURIComponent(String(value));
   }
@@ -628,12 +635,10 @@
       if (!track || !text(track.title) || !artistName(track)) return null;
       var addons = configuredAddons();
       if (!addons.length) return null;
-      var fallback = setting("") !== false;
-      for (var i = 0; i < addons.length; i += 1) {
+for (var i = 0; i < addons.length; i += 1) {
         var files = resolveDownloadWithAddon(addons[i], track);
         if (files && files.length) return files;
-        if (!fallback) break;
-      }
+}
       return null;
     } catch (error) {
       try { myspoti.log("Stream Bridge: configured add-ons could not provide a download."); } catch (ignored) {}
@@ -646,12 +651,10 @@
       if (!track || !text(track.title) || !artistName(track)) return null;
       var addons = configuredAddons();
       if (!addons.length) return null;
-      var fallback = setting("") !== false;
-      for (var i = 0; i < addons.length; i += 1) {
+for (var i = 0; i < addons.length; i += 1) {
         var answer = resolveWithAddon(addons[i], track);
         if (answer) return answer;
-        if (!fallback) break;
-      }
+}
       return null;
     } catch (error) {
       try { myspoti.log("Stream Bridge: all configured add-ons failed to resolve this track."); } catch (ignored) {}
