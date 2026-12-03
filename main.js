@@ -747,3 +747,70 @@
     }
     var result = null;
     for (var attempt = 1; attempt <= 3; attempt++) {
+      result = requestJson(addonEndpoint(base, "/search", {
+        q: TEST_QUERY, limit: 5, type: "track"
+      }), REQUEST_TIMEOUT_MS);
+      if (result.ok) break;
+      // Retry only transient failures. A 403/404 is a provider response, not
+      // a transient connection problem, so repeating it cannot help.
+      if ([0, 408, 425, 429, 500, 502, 503, 504].indexOf(Number(result.status) || 0) < 0) break;
+    }
+    if (!result || !result.ok) {
+      notify((text(manifest.name) || ("Add-on " + index)) +
+        ": manifest OK, but " + connectionFailure("search", result) +
+        " (search endpoint).");
+      return;
+    }
+    notify((text(manifest.name) || ("Add-on " + index)) +
+      ": connection test passed (" + trackArrays(result.data).length + " tracks returned).");
+  }
+
+  myspoti.provide("status", function () {
+    var addons = configuredAddons();
+    if (!addons.length) return { live: false, detail: "Add at least one enabled HTTPS Eclipse add-on URL in Stream Bridge settings." };
+    for (var i = 0; i < addons.length; i += 1) {
+      if (getManifest(addons[i].base)) return { live: true };
+    }
+    return { live: false, detail: "No configured Eclipse add-on is responding. Test each add-on in settings." };
+  });
+
+  myspoti.provide("download-source", function (track) {
+    try {
+      if (!track || !text(track.title) || !artistName(track)) return null;
+      var addons = configuredAddons();
+      if (!addons.length) return null;
+for (var i = 0; i < addons.length; i += 1) {
+        var files = resolveDownloadWithAddon(addons[i], track);
+        if (files && files.length) return files;
+}
+      return null;
+    } catch (error) {
+      try { myspoti.log("Stream Bridge: configured add-ons could not provide a download."); } catch (ignored) {}
+      return null;
+    }
+  });
+
+  myspoti.provide("audio-source", function (track) {
+    try {
+      if (!track || !text(track.title) || !artistName(track)) return null;
+      var addons = configuredAddons();
+      if (!addons.length) return null;
+for (var i = 0; i < addons.length; i += 1) {
+        var answer = resolveWithAddon(addons[i], track);
+        if (answer) return answer;
+}
+      return null;
+    } catch (error) {
+      try { myspoti.log("Stream Bridge: all configured add-ons failed to resolve this track."); } catch (ignored) {}
+      return null;
+    }
+  });
+
+  myspoti.on("queue", function(event) { try { prepareUpcomingQueue(event && event.next); } catch(ignored) {} });
+
+  myspoti.on("setting", function (event) {
+    if (!event || !event.pressed) return;
+    var match = text(event.key).match(/^addon_([1-3])_test$/);
+    if (match) testAddon(Number(match[1]));
+  });
+}());
