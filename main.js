@@ -8,7 +8,7 @@
 (function () {
   "use strict";
 
-  var ADDON_COUNT = 3;
+  var ADDON_COUNT = 5;
   var REQUEST_TIMEOUT_MS = 9000;
   var MANIFEST_TIMEOUT_MS = 6000;
   var STREAM_TIMEOUT_MS = 10000;
@@ -810,7 +810,7 @@ for (var i = 0; i < addons.length; i += 1) {
 
   myspoti.on("setting", function (event) {
     if (!event || !event.pressed) return;
-    var match = text(event.key).match(/^addon_([1-3])_test$/);
+    var match = text(event.key).match(/^addon_([1-5])_test$/);
     if (match) testAddon(Number(match[1]));
   });
 }());
