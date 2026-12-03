@@ -52,10 +52,10 @@
       "help": "Requested from each provider when resolving and streaming. The provider may fall back if the selected quality is unavailable.",
       "default": "HI_RES_LOSSLESS",
       "options": [
-        { "value": "HI_RES_LOSSLESS", "label": "Hi-Res Lossless" },
-        { "value": "LOSSLESS", "label": "Lossless" },
-        { "value": "HIGH", "label": "High" },
-        { "value": "LOW", "label": "Low" }
+        "HI_RES_LOSSLESS",
+        "LOSSLESS",
+        "HIGH",
+        "LOW"
       ]
     }
   ],
