@@ -39,7 +39,7 @@ const settings = {
 const routes = {
   'https://two.example/manifest.json': { id: 'two', resources: ['search', 'stream'], name: 'Provider Two' },
   'https://two.example/search?q=Never%20Gonna%20Give%20You%20Up%20Rick%20Astley': { tracks: [] },
-  'https://two.example/search?q=Rick%20Astley%20Never%20Gonna%20Give%20You%20Up': {
+  'https://two.example/search?q=Rick%20Astley%20Never%20Gonna%20Give%20You%20Up&limit=10&type=track': {
     tracks: [{ id: 'track-1', title: 'Never Gonna Give You Up', artist: 'Rick Astley', duration: 213, format: 'mp3' }]
   },
   'https://two.example/stream/track-1': { url: 'https://cdn.example/audio.mp3', format: 'mp3', quality: '320kbps' }
