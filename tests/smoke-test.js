@@ -26,7 +26,7 @@ function makeRuntime(settings, handler) {
           status: value.status || 200,
           headers: value.headers || {},
           body: value.body || '',
-          json: () => value.data
+          json: () => { if (value.jsonError) throw new Error('invalid json'); return value.data; }
         };
       } },
       provide: (name, fn) => { provided[name] = fn; },
@@ -47,6 +47,7 @@ const requested = {
 };
 
 const settings = {
+  quality: 'LOSSLESS',
   addon_1_url: 'https://one.example/user-token/manifest.json?key=abc',
   addon_1_enabled: true,
   addon_2_url: 'https://two.example/manifest.json',
@@ -75,6 +76,7 @@ const routes = url => {
     return { data: { id: 'two', resources: ['search', 'stream'], name: 'Provider Two' } };
   }
   if (url.startsWith('https://two.example/search?')) {
+    assert(url.includes('quality=LOSSLESS'), 'selected quality should be forwarded to provider endpoints');
     return { data: { tracks: [{ id: 'track-2', title: requested.title, artist: requested.artist, duration: 213, format: 'mp3' }] } };
   }
   if (url === 'https://two.example/stream/track-2') {
@@ -91,6 +93,7 @@ assert(resolved.codec === 'flac' && resolved.mimeType === 'audio/flac', 'should 
 assert(resolved.expiresInMs > 0, 'should convert expiresAt to expiresInMs');
 runtime.listeners.setting({ key: 'addon_2_test', pressed: true });
 assert(runtime.notifications.some(n => n.includes('Provider Two') && n.includes('passed')), 'test button should report provider test result');
+assert(runtime.notifications.some(n => n.includes('Provider Two') && n.includes('passed')), 'test button should report provider test result');
 
 const dashSettings = { addon_1_url: 'https://dash.example/manifest.json', addon_1_enabled: true };
 const mpd = '<MPD><Period><AdaptationSet><Representation codecs="fLaC"><SegmentTemplate initialization="https://cdn.example/init.mp4" media="https://cdn.example/$Number$.m4s"><SegmentTimeline><S d="1000" r="1"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>';
@@ -106,4 +109,19 @@ const dashRuntime = makeRuntime(dashSettings, url => {
 const dashAnswer = dashRuntime.provided['audio-source'](requested);
 assert(dashAnswer && dashAnswer.manifest === 'base64:' + mpd, 'should convert supported DASH-FLAC MPD into the host audio.manifest response');
 
-console.log('Stream Bridge smoke tests passed: tokenised URLs, resolver-first matching, stream headers, expiry, search fallback and DASH-FLAC.');
+const diagnosticRuntime = makeRuntime({ addon_1_url: 'https://bad.example/manifest.json' }, url => {
+  if (url === 'https://bad.example/manifest.json') return { status: 401, data: {} };
+  return null;
+});
+diagnosticRuntime.listeners.setting({ key: 'addon_1_test', pressed: true });
+assert(diagnosticRuntime.notifications.some(n => n.includes('manifest HTTP 401')), 'connection test should report manifest HTTP status');
+assert(!diagnosticRuntime.notifications.some(n => n.includes('bad.example')), 'connection test must not expose provider URLs');
+
+const invalidJsonRuntime = makeRuntime({ addon_1_url: 'https://invalid.example/manifest.json' }, url => {
+  if (url === 'https://invalid.example/manifest.json') return { status: 200, jsonError: true };
+  return null;
+});
+invalidJsonRuntime.listeners.setting({ key: 'addon_1_test', pressed: true });
+assert(invalidJsonRuntime.notifications.some(n => n.includes('invalid JSON') && n.includes('HTTP 200')), 'connection test should distinguish invalid JSON');
+
+console.log('Stream Bridge smoke tests passed: tokenised URLs, resolver-first matching, quality forwarding, connection diagnostics, stream headers, expiry, search fallback and DASH-FLAC.');
