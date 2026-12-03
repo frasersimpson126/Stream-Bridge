@@ -47,7 +47,6 @@ const requested = {
 };
 
 const settings = {
-  quality: 'LOSSLESS',
   addon_1_url: 'https://one.example/user-token/manifest.json?key=abc',
   addon_1_enabled: true,
   addon_2_url: 'https://two.example/manifest.json',
@@ -56,12 +55,12 @@ const settings = {
 
 const routes = url => {
   if (url === 'https://one.example/user-token/manifest.json?key=abc') {
-    return { data: { id: 'one', name: 'Resolver Provider', resources: ['stream', 'resolve'] } };
+    return { data: { id: 'one', name: 'Resolver Provider', resources: ['stream', 'resolve'], settings: [{ key: 'quality', type: 'select', default: 'LOW', options: ['LOW', 'LOSSLESS'] }] } };
   }
-  if (url.startsWith('https://one.example/user-token/resolve?') && url.includes('key=abc')) {
+  if (url.startsWith('https://one.example/user-token/resolve?') && url.includes('key=abc') && !url.includes('quality=')) {
     return { data: { item: { id: 'resolved-1', type: 'track', isrc: 'GBUM71029604' } } };
   }
-  if (url.startsWith('https://one.example/user-token/stream/resolved-1?') && url.includes('key=abc') && url.includes('quality=LOSSLESS')) {
+  if (url.startsWith('https://one.example/user-token/stream/resolved-1?') && url.includes('key=abc') && !url.includes('quality=')) {
     return { data: {
       url: 'https://cdn.example/audio.flac',
       format: 'flac',
@@ -76,10 +75,10 @@ const routes = url => {
     return { data: { id: 'two', resources: ['search', 'stream'], name: 'Provider Two' } };
   }
   if (url.startsWith('https://two.example/search?')) {
-    assert(url.includes('quality=LOSSLESS'), 'selected quality should be forwarded to provider endpoints');
+    assert(!url.includes('quality='), 'Stream Bridge should leave quality selection to the add-on');
     return { data: { tracks: [{ id: 'track-2', title: requested.title, artist: requested.artist, duration: 213, format: 'mp3' }] } };
   }
-  if (url.startsWith('https://two.example/stream/track-2?') && url.includes('quality=LOSSLESS')) {
+  if (url.startsWith('https://two.example/stream/track-2?') && !url.includes('quality=')) {
     return { data: { url: 'https://cdn.example/audio.mp3', format: 'mp3', quality: '320kbps' } };
   }
   return null;
@@ -123,4 +122,4 @@ const invalidJsonRuntime = makeRuntime({ addon_1_url: 'https://invalid.example/m
 invalidJsonRuntime.listeners.setting({ key: 'addon_1_test', pressed: true });
 assert(invalidJsonRuntime.notifications.some(n => n.includes('invalid JSON') && n.includes('HTTP 200')), 'connection test should distinguish invalid JSON');
 
-console.log('Stream Bridge smoke tests passed: tokenised URLs, resolver-first matching, quality forwarding, connection diagnostics, stream headers, expiry, search fallback and DASH-FLAC.');
+console.log('Stream Bridge smoke tests passed: tokenised URLs, resolver-first matching, add-on-managed quality, connection diagnostics, stream headers, expiry, search fallback and DASH-FLAC.');
