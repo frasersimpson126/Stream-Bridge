@@ -1,34 +1,54 @@
 # Stream Bridge
 
-A Revera extension that connects up to three Eclipse Music add-ons for streaming and downloads.
+Orpheon audio-source and download-source extension that bridges up to five Eclipse Music add-ons into Orpheon's playback and offline-download source orders.
 
 ## Features
 
-- Configure up to three add-ons, each with a private HTTPS manifest URL, an enable switch and a connection test.
-- Automatically try the next enabled add-on when a provider cannot resolve or stream a track.
-- Follow the Eclipse add-on protocol: tokenised manifest URLs, ISRC lookup, provider `/resolve`, then search fallback.
-- Let each provider add-on choose its own stream quality. Preserve returned audio metadata, stream headers and expiry details; support compatible DASH-FLAC manifests when the host supports `audio.manifest`.
-- Match recordings using ISRC, artist and title, with cleaned metadata and guarded fuzzy matching as fallbacks.
-- Prefer cached catalogue matches where available.
-- Automatically prepare up to five upcoming queue tracks to warm provider caches.
-- Stream and download supported audio formats.
+- Up to **five add-ons**, each with its own secret manifest URL, enable switch and **Test add-on** button.
+- Add-ons are tried in order (Add-on 1 first); if one has no match or no direct stream, the next is tried.
+- Per add-on: ISRC resolution, then the identity resolver, then search, depending on what its manifest advertises.
+- Playback and downloads. Downloads return direct FLAC, M4A or MP3 files (or a FLAC DASH manifest) from up to three add-ons, ordered by the quality Orpheon asked for.
+- Reports add-on health to Orpheon, caches manifests, and looks ahead at the next one or two queued songs.
+- URLs, tokens and track details are never logged.
 
-## Setup
+## Configure
 
-1. Install the extension in Revera.
-2. Open its settings.
-3. Paste each add-on's HTTPS `manifest.json` URL into an add-on URL field.
-4. Enable the add-ons you want to use.
-5. Test each configured connection.
+1. Install the extension and open its settings page.
+2. Paste each add-on's full HTTPS `manifest.json` URL into Add-on 1–5 and leave Enable on.
+3. Press **Test add-on N**. It checks the manifest and a sample search; a real playback is the definitive test.
+4. Put your preferred add-on in Add-on 1, the next in Add-on 2, and so on.
 
-Enabled add-ons are tried in settings order. Provider fallback is automatic; there is no separate fallback setting. Queue preparation is automatic and does not require a separate add-on or setting.
+Changing a URL or switch clears its cached data.
 
-## Documentation
+## Matching
 
-- [Revera extension API](https://github.com/kota-zo/myspoti/blob/main/docs/extensions/API.md)
-- [Eclipse Music add-on guide](https://eclipsemusic.app/docs)
+- An ISRC match is always accepted.
+- Otherwise the title must match (ignoring `feat.`, `remastered 2011`, `radio edit` and similar), at least one artist must match as a whole name, and the length must be at most 5 s shorter or 12 s longer than the song.
+- Version words like `live`, `acoustic`, `instrumental` and `remix` are never ignored.
+- If nothing matches, up to three broader searches are tried under stricter rules.
 
+## Limits
 
-## Compatibility notes
+- Each lookup has a time budget (9 s when a song is about to play, 15 s when asked ahead, 26 s for downloads). Earlier add-ons get the larger share.
+- Timeouts and `429`s are not retried. Stream Bridge stays under Orpheon's 120 requests a minute.
+- Add-ons must be reachable over public HTTPS and return direct audio URLs. No cookies, redirects, localhost/LAN, HLS, or format conversion.
+- Requests use a browser User-Agent because some add-ons block unknown agents.
+- It does not bypass DRM, subscriptions or paywalls. Use only providers you are authorised to access.
 
-Stream Bridge uses the documented Eclipse add-on endpoints and resource declarations. Add-ons that provide a direct HTTPS stream URL are supported; compatible DASH-FLAC streams are converted to the Revera audio-manifest format. HLS manifests, encrypted streams, non-FLAC DASH layouts, and add-ons that require Eclipse-only access tokens cannot be translated automatically by this extension.
+## Troubleshooting
+
+When nothing can provide a song, the log has one line with a reason per add-on, e.g. `A1:manifest-http-503, A2:no-match`. Common reasons: `manifest-…` (unreachable or invalid), `no-match`, `no-stream`/`stream-…`, `stream-unusable` (HLS, expired or unsupported format), `budget`/`rate-limit-local`. The song then plays on Spotify.
+
+## Development
+
+```
+myspoti-ext check .
+myspoti-ext pack .
+```
+
+The manifest needs `audio.source`, `download.source`, `network` and `settings.page`. Queue prefetch needs the action for the `queue` event; without it the extension still loads and skips prefetch. An optional `clear_cache` button setting clears all caches.
+
+## API references
+
+- [Orpheon / Myspoti extension API](https://github.com/kota-zo/myspoti/blob/main/docs/extensions/API.md)
+- [Eclipse Music add-on developer guide](https://eclipsemusic.app/docs)
