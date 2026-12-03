@@ -23,6 +23,48 @@
   }
 
   var addonQueryByBase = {};
+  var addonQualityByBase = {};
+
+  function qualityOptionValue(option) {
+    if (typeof option === "string" || typeof option === "number") return text(option);
+    if (!option || typeof option !== "object") return "";
+    return text(option.value || option.id || option.key || option.name || option.label);
+  }
+
+  function qualityRank(value) {
+    var quality = text(value).toUpperCase().replace(/[\\s-]+/g, "_");
+    if (quality === "MAX" || quality === "HI_RES_LOSSLESS" || quality === "HIRES_LOSSLESS") return 1000;
+    if (quality === "HIRES" || quality === "HI_RES" || quality.indexOf("HIRES") === 0) return 900;
+    if (quality === "LOSSLESS" || quality.indexOf("LOSSLESS") === 0) return 800;
+    if (quality === "HIGH" || quality.indexOf("HIGH") === 0) return 600;
+    if (quality === "MEDIUM") return 400;
+    if (quality === "LOW" || quality.indexOf("LOW") === 0) return 100;
+    var numeric = quality.match(/\\d+(?:\\.\\d+)?/);
+    return numeric ? Number(numeric[0]) : -1;
+  }
+
+  function declaredAddonQuality(manifest) {
+    var settings = manifest && Array.isArray(manifest.settings) ? manifest.settings : [];
+    for (var i = 0; i < settings.length; i += 1) {
+      var item = settings[i];
+      if (!item || text(item.key).toLowerCase() !== "quality") continue;
+      var options = Array.isArray(item.options) ? item.options : [];
+      if (!options.length) return text(item.default) || null;
+      var selected = "";
+      var bestRank = -1;
+      for (var j = 0; j < options.length; j += 1) {
+        var value = qualityOptionValue(options[j]);
+        var rank = qualityRank(value);
+        if (value && rank > bestRank) {
+          selected = value;
+          bestRank = rank;
+        }
+      }
+      // For custom provider labels, assume the first declared option is highest.
+      return selected || qualityOptionValue(options[0]) || text(item.default) || null;
+    }
+    return null;
+  }
 
   function addonBase(index) {
     var raw = text(setting("addon_" + index + "_url"));
@@ -44,6 +86,11 @@
       }
     }
     var query = Object.keys(endpointParams).length ? myspoti.query(endpointParams) : "";
+    var quality = addonQualityByBase[base];
+    if (quality && path !== "/manifest.json" && path !== "/manifest") {
+      endpointParams.quality = quality;
+      query = myspoti.query(endpointParams);
+    }
     var tokenQuery = addonQueryByBase[base] || "";
     if (tokenQuery) query = query ? query + "&" + tokenQuery : tokenQuery;
     return base + path + (query ? "?" + query : "");
@@ -114,9 +161,11 @@
   }
 
   function inspectManifest(base) {
+    addonQualityByBase[base] = null;
     var result = requestJson(addonEndpoint(base, "/manifest.json"), MANIFEST_TIMEOUT_MS);
     if (!result.ok) return { manifest: null, error: result.error || "request-error", status: result.status || 0 };
     var manifest = result.data;
+    addonQualityByBase[base] = declaredAddonQuality(manifest);
     if (!manifest || !manifest.id || !Array.isArray(manifest.resources)) {
       return { manifest: null, error: "invalid-manifest", status: result.status };
     }
