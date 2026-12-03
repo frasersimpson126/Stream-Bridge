@@ -539,15 +539,17 @@
     var manifest = getManifest(base);
     if (!manifest) return null;
     if (prepared) return audioAnswer(track, fetchStream(base, prepared.id), prepared.candidate && prepared.candidate.format);
-    var resolved = null;
+    var isrcResolved = null;
     if (normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
-      resolved = resolveByIsrc(base, track, manifest);
+      isrcResolved = resolveByIsrc(base, track, manifest);
     }
+    var resolved = null;
+    if (hasResource(manifest.resources, "search")) {
+      resolved = resolveBySearch(base, track);
+    }
+    if (!resolved && isrcResolved) resolved = isrcResolved;
     if (!resolved && hasResource(manifest.resources, "resolve")) {
       resolved = resolveByIdentity(base, track, manifest);
-    }
-    if (!resolved && hasResource(manifest.resources, "search")) {
-      resolved = resolveBySearch(base, track);
     }
     if (!resolved) return null;
     if (text(resolved.streamURL)) {
@@ -586,19 +588,21 @@
     var manifest = getManifest(base);
     if (!manifest) return null;
 
-    var resolved = null;
-    var matchedByIsrc = false;
+    var isrcResolved = null;
     if (normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
-      resolved = resolveByIsrc(base, track, manifest);
-      matchedByIsrc = !!resolved;
+      isrcResolved = resolveByIsrc(base, track, manifest);
     }
+    var resolved = null;
+    if (hasResource(manifest.resources, "search")) {
+      resolved = resolveBySearch(base, track);
+    }
+    if (!resolved && isrcResolved) resolved = isrcResolved;
     if (!resolved && hasResource(manifest.resources, "resolve")) {
       resolved = resolveByIdentity(base, track, manifest);
     }
-    if (!resolved && hasResource(manifest.resources, "search")) {
-      resolved = resolveBySearch(base, track);
-    }
     if (!resolved) return null;
+    var matchedByIsrc = !!(normaliseIsrc(track.isrc) &&
+      normaliseIsrc(resolved.isrc) === normaliseIsrc(track.isrc));
 
     var stream = null;
     if (text(resolved.streamURL)) {
