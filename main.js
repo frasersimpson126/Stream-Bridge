@@ -88,8 +88,10 @@
     var query = Object.keys(endpointParams).length ? myspoti.query(endpointParams) : "";
     var quality = addonQualityByBase[base];
     if (quality && path !== "/manifest.json" && path !== "/manifest") {
-      endpointParams.quality = quality;
-      query = myspoti.query(endpointParams);
+      // Add quality explicitly rather than relying on the host query helper
+      // to preserve dynamically-added provider parameters.
+      var qualityPair = "quality=" + encodeURIComponent(quality);
+      query = query ? query + "&" + qualityPair : qualityPair;
     }
     var tokenQuery = addonQueryByBase[base] || "";
     if (tokenQuery) query = query ? query + "&" + tokenQuery : tokenQuery;
@@ -807,7 +809,8 @@
     if (!result || !result.ok) {
       notify((text(manifest.name) || ("Add-on " + index)) +
         ": manifest OK, but " + connectionFailure("search", result) +
-        " (search endpoint; no quality parameter sent).");
+        " (search endpoint; " +
+        (addonQualityByBase[base] ? "quality=" + addonQualityByBase[base] + " included." : "manifest declares no quality setting."));
       return;
     }
     notify((text(manifest.name) || ("Add-on " + index)) +
