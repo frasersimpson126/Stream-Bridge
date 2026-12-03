@@ -635,7 +635,7 @@
     if (!stream) return null;
     var manifestType = text(stream.manifest).toLowerCase();
     if (manifestType === "dash") {
-      var encodedManifest = fetchDashFlacManifest(stream);
+      var encodedManifest = fetchDashFlacManifest(stream, false);
       if (!encodedManifest) return null;
       var dashFile = { format: "dash-flac", manifest: encodedManifest, provider: "Eclipse Music" };
       var dashHeaders = copyStreamHeaders(stream.headers);
