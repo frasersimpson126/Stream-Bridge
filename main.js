@@ -8,11 +8,65 @@
 (function () {
   "use strict";
 
+  // ---------------------------------------------------------------------------
+  // Configuration
+  // ---------------------------------------------------------------------------
+
   var ADDON_COUNT = 5;
-  var REQUEST_TIMEOUT_MS = 9000;
-  var MANIFEST_TIMEOUT_MS = 6000;
-  var STREAM_TIMEOUT_MS = 10000;
+
+  // Per-request timeouts. The host raises any timeout below 1000 ms to 1000 ms,
+  // so nothing here goes lower than that.
+  var MIN_REQUEST_MS = 1000;
+  var MANIFEST_TIMEOUT_MS = 5000;
+  var STATUS_TIMEOUT_MS = 2500;
+  var ISRC_TIMEOUT_MS = 5000;
+  var IDENTITY_TIMEOUT_MS = 5000;
+  var SEARCH_TIMEOUT_MS = 4500;
+  var EXPANDED_SEARCH_TIMEOUT_MS = 2500;
+  var STREAM_TIMEOUT_MS = 8000;
+  var PREFETCH_TIMEOUT_MS = 1500;
+  var TEST_TIMEOUT_MS = 9000;
+
+  // Whole-hook budgets. Every request inside a hook is cut to what is left of
+  // its budget, so one slow add-on cannot starve the ones after it.
+  var AUDIO_NOW_BUDGET_MS = 9000;     // the song is about to play
+  var AUDIO_AHEAD_BUDGET_MS = 15000;  // the app is asking early; more time is fine
+  var DOWNLOAD_BUDGET_MS = 26000;     // the host stops a download hook at 30 s
+  var PREFETCH_BUDGET_MS = 4000;
+  var EXTRA_CANDIDATE_MIN_LEFT_MS = 6000;
+  var EXTRA_PROVIDER_BUDGET_MS = 6000;
+  var MAX_DOWNLOAD_CANDIDATES = 3;
+
+  // The host allows 120 HTTP requests a minute. Stay under it ourselves so that
+  // a burst of prefetching can never make the real playback lookup fail.
+  var RATE_WINDOW_MS = 60000;
+  var RATE_SOFT_LIMIT = 100;
+  var PREFETCH_MAX_WINDOW = 50;
+  var EXTRA_CANDIDATE_MAX_WINDOW = 60;
+
+  var MANIFEST_TTL_MS = 10 * 60 * 1000;
+  var MANIFEST_NEGATIVE_TTL_MS = 45 * 1000;
+  var PREPARED_MAX_AGE_MS = 15 * 60 * 1000;
+  var STREAM_REUSE_MS = 120 * 1000;
+  var PREFETCH_MAX_TRACKS = 2;
+
+  // Duration windows (candidate length minus requested length). Orpheon rejects
+  // downloads more than 5 s shorter or 15 s longer than the song; the long side
+  // is kept a little tighter here to leave a margin for metadata error.
+  var DURATION_SHORT_MS = 5000;
+  var DURATION_LONG_MS = 12000;
+  var FUZZY_DURATION_LONG_MS = 8000;
+
   var TEST_QUERY = "Never Gonna Give You Up Rick Astley";
+
+  // Some add-ons sit behind bot filters that reject unknown agents, so requests
+  // present a normal browser User-Agent instead of the default
+  // "Myspoti-Extension/1 (<id>)".
+  var BROWSER_UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+
+  // ---------------------------------------------------------------------------
+  // Small helpers
+  // ---------------------------------------------------------------------------
 
   function text(value) {
     return value === null || value === undefined ? "" : String(value).trim();
@@ -21,6 +75,42 @@
   function setting(key) {
     try { return myspoti.settings.get(key); } catch (ignored) { return undefined; }
   }
+
+  function featureAvailable(name) {
+    return !!(myspoti.features && myspoti.features.indexOf(name) !== -1);
+  }
+
+  function notify(message) {
+    try {
+      if (myspoti.notify) myspoti.notify(text(message).slice(0, 180));
+      else myspoti.log(text(message).slice(0, 180));
+    } catch (ignored) {}
+  }
+
+  function hasResource(resources, name) {
+    return !!(resources && typeof resources.indexOf === "function" && resources.indexOf(name) !== -1);
+  }
+
+  function encodePathSegment(value) {
+    return encodeURIComponent(String(value));
+  }
+
+  function normaliseIsrc(value) {
+    return text(value).toUpperCase().replace(/[\s-]/g, "");
+  }
+
+  function durationMs(track) {
+    var value = Number(track && track.durationMs);
+    return isFinite(value) && value > 0 ? value : 0;
+  }
+
+  function isWebAudioUrl(url) {
+    return /^https?:\/\/[^\s]+$/i.test(text(url));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Add-on URLs
+  // ---------------------------------------------------------------------------
 
   var addonQueryByBase = {};
 
@@ -49,6 +139,19 @@
     return base + path + (query ? "?" + query : "");
   }
 
+  function addonEnabled(index) {
+    return setting("addon_" + index + "_enabled") !== false;
+  }
+
+  function configuredAddons() {
+    var list = [];
+    for (var i = 1; i <= ADDON_COUNT; i += 1) {
+      var base = addonBase(i);
+      if (base && addonEnabled(i)) list.push({ index: i, base: base });
+    }
+    return list;
+  }
+
   function copyStreamHeaders(source) {
     var output = {};
     if (!source || typeof source !== "object") return output;
@@ -65,136 +168,267 @@
     return output;
   }
 
-  function addonEnabled(index) {
-    return setting("addon_" + index + "_enabled") !== false;
+  // ---------------------------------------------------------------------------
+  // Budgets and the local request counter
+  // ---------------------------------------------------------------------------
+
+  function newBudget(ms) {
+    var end = Date.now() + Math.max(0, ms);
+    return { end: end, left: function () { return end - Date.now(); } };
   }
 
-  function configuredAddons() {
-    var list = [];
-    for (var i = 1; i <= ADDON_COUNT; i += 1) {
-      var base = addonBase(i);
-      if (base && addonEnabled(i)) list.push({ index: i, base: base });
+  // A child budget never outlives its parent.
+  function subBudget(parent, ms) {
+    return newBudget(Math.max(0, Math.min(ms, parent.left())));
+  }
+
+  // Earlier (preferred) add-ons get the larger share; the last one gets the rest.
+  function providerShare(budget, remainingProviders) {
+    var left = budget.left();
+    if (remainingProviders <= 1) return left;
+    return Math.max(3000, Math.round(left * 0.6));
+  }
+
+  function newContext(ms) {
+    return { budget: newBudget(ms), notes: [] };
+  }
+
+  function newRun(addon, ctx, budget) {
+    return { addon: addon, base: addon.base, ctx: ctx, budget: budget, label: "Eclipse Music", abort: false };
+  }
+
+  var requestTimes = [];
+
+  function requestsInWindow() {
+    var now = Date.now();
+    while (requestTimes.length && now - requestTimes[0] > RATE_WINDOW_MS) requestTimes.shift();
+    return requestTimes.length;
+  }
+
+  function canSpend(count) {
+    return requestsInWindow() + count <= RATE_SOFT_LIMIT;
+  }
+
+  function spend(count) {
+    var now = Date.now();
+    for (var i = 0; i < count; i += 1) requestTimes.push(now);
+  }
+
+  // Returns 0 when there is no time left for a request.
+  function effectiveTimeout(timeoutMs, budget) {
+    var timeout = Number(timeoutMs) || MANIFEST_TIMEOUT_MS;
+    if (budget) {
+      var left = budget.left();
+      if (left < MIN_REQUEST_MS) return 0;
+      timeout = Math.min(timeout, left);
     }
-    return list;
+    return Math.max(MIN_REQUEST_MS, Math.round(timeout));
   }
 
-  function notify(message) {
+  // ---------------------------------------------------------------------------
+  // Failure reasons (logged without URLs, tokens or track details)
+  // ---------------------------------------------------------------------------
+
+  function errorLabel(result) {
+    if (!result) return "error";
+    if (result.error === "http-error") return "http-" + (Number(result.status) || 0);
+    return result.error || "error";
+  }
+
+  function note(run, why) {
+    var notes = run.ctx.notes;
+    if (notes.length < 40) notes.push("A" + run.addon.index + ":" + why);
+  }
+
+  function noteResult(run, stage, result) {
+    note(run, stage + "-" + errorLabel(result));
+    if (result && (Number(result.status) === 429 || result.error === "budget" || result.error === "rate-limit-local")) {
+      run.abort = true;
+    }
+  }
+
+  function logFailure(ctx, summary) {
     try {
-      if (myspoti.notify) myspoti.notify(text(message).slice(0, 180));
-      else myspoti.log(text(message).slice(0, 180));
+      var detail = ctx.notes.join(", ").slice(0, 1500);
+      myspoti.log("Stream Bridge: " + summary + (detail ? " [" + detail + "]" : "") + ".");
     } catch (ignored) {}
   }
 
-  function hasResource(resources, name) {
-    return resources && typeof resources.indexOf === "function" && resources.indexOf(name) !== -1;
+  // ---------------------------------------------------------------------------
+  // HTTP
+  // ---------------------------------------------------------------------------
+
+  function requestHeaders() {
+    return { "Accept": "application/json", "User-Agent": BROWSER_UA };
   }
 
-  function requestJson(url, timeoutMs) {
+  function failResult(error, status, ms) {
+    return { ok: false, status: Number(status) || 0, error: error, data: null, headers: {}, ms: ms || 0 };
+  }
+
+  // Shared by myspoti.http.get and myspoti.http.all responses.
+  function jsonResultFromResponse(response, ms) {
+    if (!response) return failResult("no-response", 0, ms);
+    if (response.error) return failResult("request-error", 0, ms);
+    var status = Number(response.status) || 0;
+    if (!response.ok) {
+      return { ok: false, status: status, error: "http-error", data: null, headers: response.headers || {}, ms: ms || 0 };
+    }
+    var payload = null;
+    try { payload = response.json(); } catch (parseError) { payload = null; }
+    if (!payload || typeof payload !== "object") {
+      return { ok: false, status: status, error: "invalid-json", data: null, headers: response.headers || {}, ms: ms || 0 };
+    }
+    return { ok: true, status: status || 200, error: null, data: payload, headers: response.headers || {}, ms: ms || 0 };
+  }
+
+  function requestJson(url, timeoutMs, budget) {
+    var timeout = effectiveTimeout(timeoutMs, budget);
+    if (!timeout) return failResult("budget");
+    if (!canSpend(1)) return failResult("rate-limit-local");
+    spend(1);
+    var started = Date.now();
     try {
-      var response = myspoti.http.get(url, { timeout: timeoutMs || REQUEST_TIMEOUT_MS, headers: { "Accept": "application/json", "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36" } });
-      if (!response) {
-        return { ok: false, status: 0, error: "no-response", data: null, headers: {} };
-      }
-      if (!response.ok) {
-        return { ok: false, status: Number(response.status) || 0, error: "http-error", data: null, headers: response.headers || {} };
-      }
-      var payload;
-      try { payload = response.json(); }
-      catch (parseError) {
-        return { ok: false, status: Number(response.status) || 0, error: "invalid-json", data: null, headers: response.headers || {} };
-      }
-      if (!payload || typeof payload !== "object") {
-        return { ok: false, status: Number(response.status) || 0, error: "invalid-json", data: null, headers: response.headers || {} };
-      }
-      return { ok: true, status: Number(response.status) || 200, error: null, data: payload, headers: response.headers || {} };
+      var response = myspoti.http.get(url, { timeout: timeout, headers: requestHeaders() });
+      var result = jsonResultFromResponse(response, Date.now() - started);
+      result.timeout = timeout;
+      return result;
     } catch (error) {
       // Never include exception text: provider URLs can contain private tokens.
-      return { ok: false, status: 0, error: "request-error", data: null, headers: {} };
+      var failed = failResult("request-error", 0, Date.now() - started);
+      failed.timeout = timeout;
+      return failed;
     }
   }
 
-  function inspectManifest(base) {
-    var result = requestJson(addonEndpoint(base, "/manifest.json"), MANIFEST_TIMEOUT_MS);
-    if (!result.ok) return { manifest: null, error: result.error || "request-error", status: result.status || 0 };
-    var manifest = result.data;
+  // Retries only failures that can plausibly clear up on their own, and never
+  // retries a timeout (that just doubles the wait) or a 429 (that hammers an
+  // add-on that is already rate limiting us).
+  function requestJsonRetry(url, timeoutMs, budget, attempts) {
+    var result = null;
+    var max = attempts || 2;
+    for (var i = 0; i < max; i += 1) {
+      result = requestJson(url, timeoutMs, budget);
+      if (result.ok) return result;
+      var status = Number(result.status) || 0;
+      var transientStatus = [408, 425, 500, 502, 503, 504].indexOf(status) !== -1;
+      var fastNetworkError = status === 0 && result.error === "request-error" &&
+        result.timeout && result.ms < result.timeout * 0.5;
+      if (!transientStatus && !fastNetworkError) break;
+    }
+    return result;
+  }
+
+  // Always returns one result per URL, in order.
+  function httpBatchJson(urls, timeoutMs, budget) {
+    function allFailed(error) {
+      return urls.map(function () { return failResult(error); });
+    }
+    if (!urls.length) return [];
+    if (!featureAvailable("http.all")) return allFailed("unsupported");
+    var timeout = effectiveTimeout(timeoutMs, budget);
+    if (!timeout) return allFailed("budget");
+    if (!canSpend(urls.length)) return allFailed("rate-limit-local");
+    spend(urls.length);
+    var started = Date.now();
+    try {
+      var responses = myspoti.http.all(urls.map(function (url) {
+        return { url: url, method: "GET", timeout: timeout, headers: requestHeaders() };
+      }));
+      var elapsed = Date.now() - started;
+      return urls.map(function (url, index) {
+        return jsonResultFromResponse(responses && responses[index], elapsed);
+      });
+    } catch (error) {
+      return allFailed("request-error");
+    }
+  }
+
+  function httpBatchJsonChunked(urls, timeoutMs, budget) {
+    var out = [];
+    for (var start = 0; start < urls.length; start += 4) {
+      out = out.concat(httpBatchJson(urls.slice(start, start + 4), timeoutMs, budget));
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Manifests (cached)
+  // ---------------------------------------------------------------------------
+
+  var manifestCache = {};
+
+  function validateManifest(manifest) {
     if (!manifest || !manifest.id || !Array.isArray(manifest.resources)) {
-      return { manifest: null, error: "invalid-manifest", status: result.status };
+      return { manifest: null, error: "invalid-manifest" };
     }
     if (!hasResource(manifest.resources, "stream")) {
-      return { manifest: null, error: "missing-stream-resource", status: result.status };
+      return { manifest: null, error: "missing-stream-resource" };
     }
     if (!hasResource(manifest.resources, "search") &&
         !hasResource(manifest.resources, "resolve") &&
         !hasResource(manifest.resources, "isrc")) {
-      return { manifest: null, error: "missing-lookup-resource", status: result.status };
+      return { manifest: null, error: "missing-lookup-resource" };
     }
-    return { manifest: manifest, error: null, status: result.status };
+    return { manifest: manifest, error: null };
   }
 
-  function getManifest(base) {
-    return inspectManifest(base).manifest;
+  function manifestInfoFromResult(result) {
+    if (!result || !result.ok) {
+      return { manifest: null, error: (result && result.error) || "request-error", status: (result && result.status) || 0 };
+    }
+    var checked = validateManifest(result.data);
+    return { manifest: checked.manifest, error: checked.error, status: result.status };
+  }
+
+  // Budget and local rate-limit failures say nothing about the add-on, so they
+  // are never cached.
+  function cacheManifestInfo(base, result, info) {
+    if (result && (result.error === "budget" || result.error === "rate-limit-local" || result.error === "unsupported")) return;
+    manifestCache[base] = { t: Date.now(), info: info };
+  }
+
+  function cachedManifestInfo(base) {
+    var entry = manifestCache[base];
+    if (!entry) return null;
+    var ttl = entry.info.manifest ? MANIFEST_TTL_MS : MANIFEST_NEGATIVE_TTL_MS;
+    return Date.now() - entry.t < ttl ? entry.info : null;
+  }
+
+  // options: { fresh, timeout, attempts }
+  function inspectManifest(base, budget, options) {
+    options = options || {};
+    if (!options.fresh) {
+      var cached = cachedManifestInfo(base);
+      if (cached) return cached;
+    }
+    var result = requestJsonRetry(addonEndpoint(base, "/manifest.json"),
+      options.timeout || MANIFEST_TIMEOUT_MS, budget, options.attempts || 2);
+    var info = manifestInfoFromResult(result);
+    cacheManifestInfo(base, result, info);
+    return info;
   }
 
   function connectionFailure(label, result) {
     var error = result && result.error || "request-error";
     var status = Number(result && result.status) || 0;
-    if (error === "invalid-json") return label + " returned invalid JSON" + (status ? " (HTTP " + status + ")" : "") + ".";
-    if (error === "invalid-manifest") return "manifest JSON is missing required fields" + (status ? " (HTTP " + status + ")" : "") + ".";
-    if (error === "missing-stream-resource") return "manifest is missing the stream resource.";
-    if (error === "missing-lookup-resource") return "manifest needs search, resolve or isrc resource.";
-    if (error === "http-error") return label + " HTTP " + (status || "error") + ".";
-    if (error === "no-response") return label + " returned no response.";
-    return label + " request failed (network/timeout).";
+    if (error === "invalid-json") return label + " returned invalid JSON" + (status ? " (HTTP " + status + ")" : "");
+    if (error === "invalid-manifest") return "manifest JSON is missing required fields" + (status ? " (HTTP " + status + ")" : "");
+    if (error === "missing-stream-resource") return "manifest is missing the stream resource";
+    if (error === "missing-lookup-resource") return "manifest needs search, resolve or isrc resource";
+    if (error === "http-error") return label + " HTTP " + (status || "error");
+    if (error === "no-response") return label + " returned no response";
+    return label + " request failed (network/timeout)";
   }
 
+  function clearCaches() {
+    manifestCache = {};
+    preparedQueueMatches = {};
+  }
 
-  function requestJsonRetry(url, timeoutMs, attempts) {
-    var result={ok:false,status:0,data:null};
-    for(var i=0;i<(attempts||2);i++){result=requestJson(url,timeoutMs);if(result.ok)return result;
-      if([0,408,425,429,500,502,503,504].indexOf(Number(result.status)||0)<0)break;}
-    return result;
-  }
-  function trackArrays(data) {
-    if(!data||typeof data!=="object")return [];if(Array.isArray(data))return data;var c=data;
-    for(var d=0;d<4&&c&&typeof c==="object";d++){if(Array.isArray(c.tracks))return c.tracks;
-      if(Array.isArray(c.results))return c.results;if(Array.isArray(c.items))return c.items;
-      if(Array.isArray(c.data))return c.data;if(c.data&&typeof c.data==="object")c=c.data;else break;}
-    return [];
-  }
-  function httpBatchJson(urls,timeout) {
-    if(!urls.length||!featureAvailable("http.all"))return [];
-    try{return myspoti.http.all(urls.map(function(u){return {url:u,method:"GET",timeout:timeout};})).map(function(r){
-      if(!r||r.error||r.status!==200)return {status:r&&r.status||0,data:null};
-      try{return {status:r.status,data:r.json()};}catch(e){return {status:r.status,data:null};}});}catch(e){return [];}
-  }
-  function queueTrack(item) {
-    if(!item||!item.uri)return null;var title=text(item.title||item.name),artists=Array.isArray(item.artists)?item.artists:[];
-    var names=artists.map(function(a){return text(a&&(a.name||a));}).filter(function(v){return !!v;});
-    var artist=text(item.artist)||(names.length?names[0]:"");if(!title||!artist)return null;if(!names.length)names=[artist];
-    return {uri:text(item.uri),title:title,artist:artist,artists:names,durationMs:Number(item.durationMs)||0,isrc:text(item.isrc),album:item.album||""};
-  }
-  function prepareUpcomingQueue(nextItems) {
-    if(!featureAvailable("http.all"))return;var raw=Array.isArray(nextItems)?nextItems:[],tracks=[],seen={};
-    for(var i=0;i<raw.length&&tracks.length<5;i++){var t=queueTrack(raw[i]);if(!t||seen[t.uri])continue;seen[t.uri]=true;tracks.push(t);}
-    preparedQueueMatches={};var pending=tracks.slice(0),addons=configuredAddons();
-    for(var ai=0;ai<addons.length&&pending.length;ai++){var addon=addons[ai],manifest=getManifest(addon.base);
-      if(!manifest||!hasResource(manifest.resources,"search"))continue;
-      var urls=pending.map(function(t){return addonEndpoint(addon.base,"/search",{q:t.artist+" "+t.title,limit:10,type:"track"});}),responses=[];
-      for(var st=0;st<urls.length;st+=4)responses=responses.concat(httpBatchJson(urls.slice(st,st+4),450));
-      var matched=[],remain=[];
-      for(var j=0;j<pending.length;j++){var items=responses[j]&&responses[j].status===200?trackArrays(responses[j].data):[];
-        var c=chooseIsrcCandidate(pending[j],items)||chooseArtistTitleCandidate(pending[j],items)||chooseCleanedCandidate(pending[j],items);
-        if(!c){remain.push(pending[j]);continue;}
-        var entry={addonIndex:addon.index,id:String(c.id),isrcMatched:!!(pending[j].isrc&&text(c.isrc).toUpperCase()===text(pending[j].isrc).toUpperCase()),candidate:c};
-        preparedQueueMatches[pending[j].uri]=entry;matched.push(entry);}
-      pending=remain;var streamUrls=matched.map(function(x){return addonEndpoint(addon.base,"/stream/"+encodePathSegment(x.id));});
-      for(var k=0;k<streamUrls.length;k+=4)httpBatchJson(streamUrls.slice(k,k+4),450);
-    }
-  }
-  function takePreparedQueueMatch(track,addon) {
-    var uri=text(track&&track.uri),match=uri&&preparedQueueMatches[uri];
-    if(!match||match.addonIndex!==addon.index)return null;delete preparedQueueMatches[uri];return match;
-  }
+  // ---------------------------------------------------------------------------
+  // Track matching
+  // ---------------------------------------------------------------------------
 
   function artistName(track) {
     if (text(track && track.artist)) return text(track.artist);
@@ -209,222 +443,248 @@
     return names.join(", ");
   }
 
-  function cleanText(value) { return text(value); }
-  
   function normalize(value) {
-    return cleanText(value).toLowerCase()
-      .replace(/&/g, ' and ')
-      .replace(/[^a-z0-9]+/g, ' ')
-      .replace(/\s+/g, ' ')
+    return text(value).toLowerCase()
+      .replace(/&/g, " and ")
+      .replace(/[^a-z0-9]+/g, " ")
+      .replace(/\s+/g, " ")
       .trim();
   }
-  
-  function artistNames(value) {
-    var values = [];
-    if (Array.isArray(value)) {
-      values = value.map(function (artist) {
-        return cleanText(artist && (artist.name || artist.artist || artist));
-      });
-    } else if (value && typeof value === 'object') {
-      values = [cleanText(value.name || value.artist)];
-    } else {
-      values = [cleanText(value)];
-    }
-    return values.map(normalize).filter(function (name) { return !!name; });
+
+  // "A, B" and "A feat. B" are separate artists. "&", "and" and "/" are not
+  // split, because they appear inside real names (Simon & Garfunkel, AC/DC).
+  var ARTIST_SPLIT = /\s*(?:,|;|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+)\s*/i;
+
+  function artistItemName(item) {
+    if (typeof item === "string") return item;
+    return text(item && (item.name || item.artist || item.title));
   }
-  
+
+  function artistNames(value) {
+    var raw = [];
+    if (Array.isArray(value)) {
+      for (var i = 0; i < value.length; i += 1) raw.push(artistItemName(value[i]));
+    } else if (value && typeof value === "object") {
+      raw.push(artistItemName(value));
+    } else {
+      raw.push(text(value));
+    }
+    var names = [];
+    for (var j = 0; j < raw.length; j += 1) {
+      var parts = text(raw[j]).split(ARTIST_SPLIT);
+      for (var k = 0; k < parts.length; k += 1) {
+        var name = normalize(parts[k]);
+        if (name) names.push(name);
+      }
+    }
+    return names;
+  }
+
+  function uniqueNames(names) {
+    return names.filter(function (name, index, all) { return all.indexOf(name) === index; });
+  }
+
   function candidateArtists(candidate) {
     if (!candidate) return [];
-    var names = artistNames(candidate.artists);
-    names = names.concat(artistNames(candidate.artist));
-    return names.filter(function (name, index, all) { return all.indexOf(name) === index; });
+    return uniqueNames(artistNames(candidate.artists).concat(artistNames(candidate.artist)));
   }
-  
+
   function requestedArtists(track) {
-    var names = artistNames(track && track.artists);
-    names = names.concat(artistNames(track && track.artist));
-    return names.filter(function (name, index, all) { return all.indexOf(name) === index; });
+    return uniqueNames(artistNames(track && track.artists).concat(artistNames(track && track.artist)));
   }
-  
+
   function artistMatches(track, candidate) {
     var wanted = requestedArtists(track);
     var found = candidateArtists(candidate);
     if (!wanted.length || !found.length) return false;
-    for (var i = 0; i < wanted.length; i++) {
+    for (var i = 0; i < wanted.length; i += 1) {
       if (found.indexOf(wanted[i]) >= 0) return true;
     }
     return false;
   }
-  
-  function sameRecording(track, candidate) {
-    if (!candidate || candidate.id == null || cleanText(candidate.id) === '') return false;
-    var requestedIsrc = cleanText(track.isrc).toUpperCase();
-    var candidateIsrc = cleanText(candidate.isrc).toUpperCase();
-    if (requestedIsrc && candidateIsrc) return requestedIsrc === candidateIsrc;
-  
-    if (normalize(track.title) !== normalize(candidate.title)) return false;
-    if (!artistMatches(track, candidate)) return false;
-  
-    var wantedDuration = Number(track.durationMs || 0);
-    var foundDuration = Number(candidate.durationMs || candidate.duration_ms || 0);
-    if (!foundDuration && Number(candidate.duration || 0)) foundDuration = Number(candidate.duration) * 1000;
-    if (wantedDuration > 0 && foundDuration > 0 &&
-        Math.abs(wantedDuration - foundDuration) > 10000) return false;
-    return true;
-  }
-  
-  function candidateIsCached(candidate) {
-    if (!candidate) return false;
-    var text = cleanText(candidate.infotext);
-    return !!candidate.cached || /cached|cache hit/i.test(text) || !!candidate.infohash;
-  }
-  
-  function chooseIsrcCandidate(track, items) {
-    var wantedIsrc = normaliseIsrc(track && track.isrc);
-    if (!wantedIsrc) return null;
-    var matches = [];
-    for (var i = 0; i < items.length; i++) {
-      var item = items[i];
-      if (item && item.id && normaliseIsrc(item.isrc) === wantedIsrc) {
-        matches.push(item);
-      }
-    }
-    for (var j = 0; j < matches.length; j++) {
-      if (candidateIsCached(matches[j])) return matches[j];
-    }
-    return matches.length ? matches[0] : null;
-  }
-  
-  function sameArtistAndTitle(track, candidate) {
-    if (!candidate || candidate.id == null || cleanText(candidate.id) === '') return false;
-    var wantedTitle = normalize(track.title);
-    var foundTitle = normalize(candidate.title || candidate.name);
-    if (!wantedTitle || wantedTitle !== foundTitle) return false;
-    return artistMatches(track, candidate);
-  }
-  
-  function chooseArtistTitleCandidate(track, items) {
-    var matches = [];
-    for (var i = 0; i < items.length; i++) {
-      if (sameArtistAndTitle(track, items[i])) matches.push(items[i]);
-    }
-    for (var j = 0; j < matches.length; j++) {
-      if (candidateIsCached(matches[j])) return matches[j];
-    }
-    return matches.length ? matches[0] : null;
-  }
-  
-  function cleanTitleForMatch(value) {
-    return normalize(value)
-      .replace(/\b(?:feat|ft|featuring)\b.*$/g, '')
-      .replace(/\b(?:remaster(?:ed)?|radio edit|single version|album version|explicit|clean version|official audio|lyrics)\b/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-  }
-  
+
   function cleanArtistForMatch(value) {
-    return normalize(value)
-      .replace(/\b(?:feat|ft|featuring)\b.*$/g, '')
-      .trim();
+    return normalize(value).replace(/\b(?:feat|ft|featuring)\b.*$/, "").replace(/^the /, "").trim();
   }
-  
+
+  // Whole-name comparison only. (Prefix matching used to let "Eagles" match
+  // "Eagles of Death Metal".)
   function cleanedArtistMatches(track, candidate) {
     var wanted = requestedArtists(track).map(cleanArtistForMatch).filter(function (v) { return !!v; });
     var found = candidateArtists(candidate).map(cleanArtistForMatch).filter(function (v) { return !!v; });
-    for (var i = 0; i < wanted.length; i++) {
-      for (var j = 0; j < found.length; j++) {
-        if (wanted[i] === found[j] || wanted[i].indexOf(found[j]) === 0 || found[j].indexOf(wanted[i]) === 0) return true;
-      }
+    for (var i = 0; i < wanted.length; i += 1) {
+      if (found.indexOf(wanted[i]) >= 0) return true;
     }
     return false;
   }
-  
-  function chooseCleanedCandidate(track, items) {
-    var wantedTitle = cleanTitleForMatch(track && track.title);
-    if (!wantedTitle) return null;
-    var matches = [];
-    for (var i = 0; i < items.length; i++) {
-      var item = items[i];
-      if (!item || !item.id) continue;
-      var foundTitle = cleanTitleForMatch(item.title || item.name);
-      if (wantedTitle === foundTitle && cleanedArtistMatches(track, item)) matches.push(item);
-    }
-    for (var j = 0; j < matches.length; j++) {
-      if (candidateIsCached(matches[j])) return matches[j];
-    }
-    return matches.length ? matches[0] : null;
+
+  function cleanTitleForMatch(value) {
+    var raw = text(value)
+      // "(feat. X)" / "[ft. X]"
+      .replace(/[\(\[]\s*(?:feat|ft|featuring)\b[^\)\]]*[\)\]]/ig, " ")
+      // "Title feat. X - Remastered": drop the credit but stop at a " - " suffix
+      .replace(/\s(?:feat|ft|featuring)\.?\s.*?(?=\s[-\u2013\u2014]\s|$)/i, " ");
+    return normalize(raw)
+      .replace(/\b(?:19|20)\d{2}\s+(?:digital\s+)?remaster(?:ed)?(?:\s+version)?\b/g, " ")
+      .replace(/\bdigital\s+remaster(?:ed)?(?:\s+(?:19|20)\d{2})?(?:\s+version)?\b/g, " ")
+      .replace(/\bremaster(?:ed)?(?:\s+(?:19|20)\d{2})?(?:\s+version)?\b/g, " ")
+      .replace(/\b(?:radio edit|single version|album version|explicit|clean version|official audio|lyrics)\b/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
   }
-  
-  function candidateDurationMs(candidate) {
-    var duration = Number(candidate && (candidate.durationMs || candidate.duration_ms || 0));
-    if (!duration && Number(candidate && candidate.duration || 0)) duration = Number(candidate.duration) * 1000;
-    return duration;
+
+  // Words that make a different recording. They are never stripped, and fuzzy
+  // matching requires both titles to carry the same set.
+  var VERSION_MARKERS = /\b(?:live|acoustic|instrumental|karaoke|remix|demo|cover|tribute|slowed|reverb|sped up|nightcore|8d|a cappella|acapella|unplugged|orchestral|stripped|rehearsal)\b/g;
+
+  function versionMarkers(cleanTitle) {
+    var found = String(cleanTitle || "").match(VERSION_MARKERS) || [];
+    return found.slice().sort().join("|");
   }
-  
+
+  function candidateTitle(candidate) {
+    return candidate && (candidate.title || candidate.name);
+  }
+
   function candidateAlbum(candidate) {
     var album = candidate && candidate.album;
-    if (album && typeof album === 'object') album = album.name || album.title;
+    if (album && typeof album === "object") album = album.name || album.title;
     return normalize(album);
   }
-  
-  function candidateDurationMatches(track, candidate, toleranceMs) {
-    var wanted = Number(track && track.durationMs) || 0;
-    var found = candidateDurationMs(candidate);
-    if (!wanted || !found) return true;
-    return Math.abs(wanted - found) <= (toleranceMs || 12000);
+
+  // Some add-ons report seconds, some milliseconds.
+  function candidateDurationMs(candidate) {
+    var duration = Number(candidate && (candidate.durationMs || candidate.duration_ms || 0)) || 0;
+    if (!duration) {
+      var raw = Number(candidate && candidate.duration) || 0;
+      if (raw > 0) duration = raw > 10000 ? raw : raw * 1000;
+    }
+    return duration;
   }
-  
+
+  // Candidate length minus requested length, or null when either is unknown.
+  function durationDelta(track, candidate) {
+    var wanted = durationMs(track);
+    var found = candidateDurationMs(candidate);
+    return wanted > 0 && found > 0 ? found - wanted : null;
+  }
+
+  function durationAcceptable(track, candidate, longMs) {
+    var delta = durationDelta(track, candidate);
+    if (delta === null) return true;
+    return delta >= -DURATION_SHORT_MS && delta <= (longMs || DURATION_LONG_MS);
+  }
+
+  function candidateIsCached(candidate) {
+    if (!candidate) return false;
+    var info = text(candidate.infotext);
+    return !!candidate.cached || /cached|cache hit/i.test(info) || !!candidate.infohash;
+  }
+
+  function validCandidate(item) {
+    return !!item && item.id !== null && item.id !== undefined && text(item.id) !== "";
+  }
+
+  // Cached results first, then the closest length, then the add-on's own order.
+  function pickBest(track, items, accepts) {
+    var best = null;
+    var bestRank = Infinity;
+    for (var i = 0; i < items.length; i += 1) {
+      var item = items[i];
+      if (!validCandidate(item) || !accepts(track, item)) continue;
+      var delta = durationDelta(track, item);
+      var rank = (candidateIsCached(item) ? 0 : 1) * 1000000 +
+        (delta === null ? DURATION_SHORT_MS : Math.abs(delta));
+      if (rank < bestRank) { best = item; bestRank = rank; }
+    }
+    return best;
+  }
+
+  function acceptsIsrc(track, item) {
+    var wanted = normaliseIsrc(track && track.isrc);
+    return !!wanted && normaliseIsrc(item.isrc) === wanted;
+  }
+
+  function acceptsArtistTitle(track, item) {
+    var wanted = normalize(track && track.title);
+    if (!wanted || wanted !== normalize(candidateTitle(item))) return false;
+    return artistMatches(track, item) && durationAcceptable(track, item);
+  }
+
+  function acceptsCleaned(track, item) {
+    var wanted = cleanTitleForMatch(track && track.title);
+    if (!wanted || wanted !== cleanTitleForMatch(candidateTitle(item))) return false;
+    return cleanedArtistMatches(track, item) && durationAcceptable(track, item);
+  }
+
+  function chooseIsrcCandidate(track, items) {
+    return pickBest(track, items, acceptsIsrc);
+  }
+
+  function chooseArtistTitleCandidate(track, items) {
+    return pickBest(track, items, acceptsArtistTitle);
+  }
+
+  function chooseCleanedCandidate(track, items) {
+    return pickBest(track, items, acceptsCleaned);
+  }
+
+  function selectFromSearch(track, items) {
+    return chooseIsrcCandidate(track, items) ||
+      chooseArtistTitleCandidate(track, items) ||
+      chooseCleanedCandidate(track, items);
+  }
+
   function tokenSimilarity(a, b) {
-    var left = normalize(a).split(' ').filter(function (v) { return !!v; });
-    var right = normalize(b).split(' ').filter(function (v) { return !!v; });
+    var left = normalize(a).split(" ").filter(function (v) { return !!v; });
+    var right = normalize(b).split(" ").filter(function (v) { return !!v; });
     if (!left.length || !right.length) return 0;
     var common = 0;
-    for (var i = 0; i < left.length; i++) {
-      if (right.indexOf(left[i]) >= 0) common++;
+    for (var i = 0; i < left.length; i += 1) {
+      if (right.indexOf(left[i]) >= 0) common += 1;
     }
     return common / Math.max(left.length, right.length);
   }
-  
+
   function cleanedArtistSimilarity(track, candidate) {
     var wanted = requestedArtists(track).map(cleanArtistForMatch).filter(function (v) { return !!v; });
     var found = candidateArtists(candidate).map(cleanArtistForMatch).filter(function (v) { return !!v; });
     var best = 0;
-    for (var i = 0; i < wanted.length; i++) {
-      for (var j = 0; j < found.length; j++) {
+    for (var i = 0; i < wanted.length; i += 1) {
+      for (var j = 0; j < found.length; j += 1) {
         if (wanted[i] === found[j]) return 1;
         best = Math.max(best, tokenSimilarity(wanted[i], found[j]));
       }
     }
     return best;
   }
-  
+
+  // Search-only fallback: needs stronger evidence than the exact paths.
   function chooseExpandedCandidate(track, items) {
     var wantedTitle = cleanTitleForMatch(track && track.title);
     var wantedAlbum = normalize(track && track.album && (track.album.name || track.album));
+    var wantedMarkers = versionMarkers(wantedTitle);
     var matches = [];
-    for (var i = 0; i < items.length; i++) {
+    for (var i = 0; i < items.length; i += 1) {
       var item = items[i];
-      if (!item || !item.id) continue;
-      var foundTitle = cleanTitleForMatch(item.title || item.name);
+      if (!validCandidate(item)) continue;
+      var foundTitle = cleanTitleForMatch(candidateTitle(item));
       var titleScore = tokenSimilarity(wantedTitle, foundTitle);
-      var exactTitle = wantedTitle && wantedTitle === foundTitle;
-      var artistScore = cleanedArtistSimilarity(track, item);
-      // Search-only fallbacks need stronger evidence than the normal exact
-      // matching path. Fuzzy titles require both a strong artist match and
-      // an available, close duration to prevent unrelated songs being picked.
+      var exactTitle = !!wantedTitle && wantedTitle === foundTitle;
       if (!exactTitle && titleScore < 0.82) continue;
+      if (versionMarkers(foundTitle) !== wantedMarkers) continue;
+      var artistScore = cleanedArtistSimilarity(track, item);
       if (artistScore < 0.60) continue;
-      var wantedDuration = Number(track && track.durationMs) || 0;
-      var foundDuration = candidateDurationMs(item);
-      if (!exactTitle && (!wantedDuration || !foundDuration ||
-          Math.abs(wantedDuration - foundDuration) > 8000)) continue;
-      if (!candidateDurationMatches(track, item, 12000)) continue;
+      var delta = durationDelta(track, item);
+      // A fuzzy title also needs a known, close duration.
+      if (!exactTitle && (delta === null || delta < -DURATION_SHORT_MS || delta > FUZZY_DURATION_LONG_MS)) continue;
+      if (!durationAcceptable(track, item)) continue;
       matches.push({
         item: item,
         albumScore: wantedAlbum && candidateAlbum(item) === wantedAlbum ? 1 : 0,
         titleScore: titleScore,
         artistScore: artistScore,
-        durationDelta: wantedDuration && foundDuration ? Math.abs(wantedDuration - foundDuration) : 999999999
+        durationDelta: delta === null ? 999999999 : Math.abs(delta)
       });
     }
     matches.sort(function (a, b) {
@@ -436,55 +696,130 @@
     });
     return matches.length ? matches[0].item : null;
   }
-  
+
   function expandedSearchQueries(track) {
     var artist = cleanArtistForMatch(track && (track.artist || (track.artists && track.artists[0])));
     var title = cleanTitleForMatch(track && track.title);
     var queries = [];
-    if (artist && title) queries.push(artist + ' ' + title);
+    if (artist && title) queries.push(artist + " " + title);
     if (title) queries.push(title);
     if (artist) queries.push(artist);
     return queries.filter(function (query, index, all) {
       return !!query && all.indexOf(query) === index;
     });
   }
-  
+
+  // Add-on versions have returned the same catalogue list under different
+  // envelope keys. Unwrap only known container shapes; never treat metadata
+  // objects as track candidates.
   function trackArrays(data) {
-    if (!data || typeof data !== 'object') return [];
+    if (!data || typeof data !== "object") return [];
     if (Array.isArray(data)) return data;
     var current = data;
-    // Addon versions have returned the same catalogue list under different
-    // envelope keys. Unwrap only known container shapes; never treat metadata
-    // objects as track candidates.
-    for (var depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+    for (var depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
       if (Array.isArray(current.tracks)) return current.tracks;
       if (Array.isArray(current.results)) return current.results;
       if (Array.isArray(current.items)) return current.items;
       if (Array.isArray(current.data)) return current.data;
-      if (current.data && typeof current.data === 'object') current = current.data;
+      if (current.data && typeof current.data === "object") current = current.data;
       else break;
     }
     return [];
   }
-  
-  
-  
+
+  // ---------------------------------------------------------------------------
+  // Upcoming-queue prefetch
+  // ---------------------------------------------------------------------------
+
   var preparedQueueMatches = {};
 
-  function normalise(value) { return normalize(value); }
-  function normaliseIsrc(value) { return text(value).toUpperCase().replace(/[\s-]/g, ""); }
-  function durationMs(track) {
-    var value = Number(track && track.durationMs);
-    return isFinite(value) && value > 0 ? value : 0;
+  function queueTrack(item) {
+    if (!item || !item.uri) return null;
+    var title = text(item.title || item.name);
+    var artists = Array.isArray(item.artists) ? item.artists : [];
+    var names = artists.map(function (a) { return text(a && (a.name || a)); }).filter(function (v) { return !!v; });
+    var artist = text(item.artist) || (names.length ? names[0] : "");
+    if (!title || !artist) return null;
+    if (!names.length) names = [artist];
+    return {
+      uri: text(item.uri), title: title, artist: artist, artists: names,
+      durationMs: Number(item.durationMs) || 0, isrc: text(item.isrc), album: item.album || ""
+    };
   }
 
-  function encodePathSegment(value) {
-    return encodeURIComponent(String(value));
+  // Looks up the next one or two songs on the preferred add-ons and warms their
+  // stream endpoints. Best effort: it stays small and quiet so it can never use
+  // up the request budget that real playback needs.
+  function prepareUpcomingQueue(nextItems) {
+    if (!featureAvailable("http.all")) return;
+    var raw = Array.isArray(nextItems) ? nextItems : [];
+    var tracks = [];
+    var seen = {};
+    for (var i = 0; i < raw.length && tracks.length < PREFETCH_MAX_TRACKS; i += 1) {
+      var t = queueTrack(raw[i]);
+      if (!t || seen[t.uri]) continue;
+      seen[t.uri] = true;
+      tracks.push(t);
+    }
+    var previous = preparedQueueMatches;
+    preparedQueueMatches = {};
+    tracks.forEach(function (track) {
+      if (previous[track.uri]) preparedQueueMatches[track.uri] = previous[track.uri];
+    });
+    var pending = tracks.filter(function (track) { return !preparedQueueMatches[track.uri]; });
+    if (!pending.length || requestsInWindow() > PREFETCH_MAX_WINDOW) return;
+
+    var budget = newBudget(PREFETCH_BUDGET_MS);
+    var addons = configuredAddons();
+    for (var ai = 0; ai < addons.length && pending.length && budget.left() >= 2000; ai += 1) {
+      var addon = addons[ai];
+      var info = inspectManifest(addon.base, budget, { attempts: 1 });
+      if (!info.manifest || !hasResource(info.manifest.resources, "search")) continue;
+      var urls = pending.map(function (track) {
+        return addonEndpoint(addon.base, "/search", { q: track.artist + " " + track.title, limit: 10, type: "track" });
+      });
+      var responses = httpBatchJsonChunked(urls, PREFETCH_TIMEOUT_MS, budget);
+      var matched = [];
+      var remain = [];
+      for (var j = 0; j < pending.length; j += 1) {
+        var response = responses[j];
+        // The add-on itself failed: leave the song to the normal lookup at play
+        // time instead of spending more requests on lower-priority add-ons.
+        if (!response || !response.ok) continue;
+        var candidate = selectFromSearch(pending[j], trackArrays(response.data));
+        if (!candidate) { remain.push(pending[j]); continue; }
+        var entry = { addonIndex: addon.index, id: text(candidate.id), candidate: candidate, stream: null, t: Date.now() };
+        preparedQueueMatches[pending[j].uri] = entry;
+        matched.push(entry);
+      }
+      pending = remain;
+
+      var needStream = matched.filter(function (entry) { return !text(entry.candidate.streamURL); });
+      var streamResponses = httpBatchJsonChunked(needStream.map(function (entry) {
+        return addonEndpoint(addon.base, "/stream/" + encodePathSegment(entry.id));
+      }), PREFETCH_TIMEOUT_MS, budget);
+      needStream.forEach(function (entry, k) {
+        if (streamResponses[k] && streamResponses[k].ok) {
+          entry.stream = streamResponses[k].data;
+          entry.t = Date.now();
+        }
+      });
+    }
   }
 
-  function isWebAudioUrl(url) {
-    return /^https?:\/\/[^\s]+$/i.test(text(url));
+  function takePreparedQueueMatch(track, addon) {
+    var uri = text(track && track.uri);
+    var entry = uri && preparedQueueMatches[uri];
+    if (!entry) return null;
+    if (Date.now() - entry.t > PREPARED_MAX_AGE_MS) { delete preparedQueueMatches[uri]; return null; }
+    if (entry.addonIndex !== addon.index) return null;
+    delete preparedQueueMatches[uri];
+    return entry;
   }
+
+  // ---------------------------------------------------------------------------
+  // Audio / download answers
+  // ---------------------------------------------------------------------------
 
   function mimeFor(format, codec, container) {
     var value = text(container || format || codec).toLowerCase();
@@ -497,18 +832,20 @@
     return "";
   }
 
-  function featureAvailable(name) {
-    return !!(myspoti.features && myspoti.features.indexOf(name) !== -1);
-  }
-
-  function fetchDashFlacManifest(stream, forPlayback) {
+  function fetchDashFlacManifest(stream, forPlayback, run) {
     if (!stream || (forPlayback && !featureAvailable("audio.manifest")) ||
         text(stream.manifest).toLowerCase() !== "dash") return null;
     var codec = text(stream.codec || stream.format).toLowerCase();
     var container = text(stream.container).toLowerCase();
     if (codec !== "flac" || container !== "fmp4" || !isWebAudioUrl(stream.url)) return null;
+    var timeout = effectiveTimeout(STREAM_TIMEOUT_MS, run && run.budget);
+    if (!timeout || !canSpend(1)) return null;
+    spend(1);
     try {
-      var response = myspoti.http.get(text(stream.url), { timeout: STREAM_TIMEOUT_MS });
+      var options = { timeout: timeout };
+      var headers = copyStreamHeaders(stream.headers);
+      if (Object.keys(headers).length) options.headers = headers;
+      var response = myspoti.http.get(text(stream.url), options);
       if (!response || !response.ok || typeof response.body !== "string") return null;
       var mpd = response.body;
       if (!mpd || mpd.length > 1024 * 1024) return null;
@@ -524,11 +861,11 @@
     } catch (ignored) { return null; }
   }
 
-  function audioAnswer(requested, stream, fallbackFormat) {
+  function audioAnswer(requested, stream, fallbackFormat, run) {
     if (!stream) return null;
     var manifestType = text(stream.manifest).toLowerCase();
     if (manifestType === "dash") {
-      var encodedManifest = fetchDashFlacManifest(stream, true);
+      var encodedManifest = fetchDashFlacManifest(stream, true, run);
       if (!encodedManifest) return null;
       var dashAnswer = { manifest: encodedManifest, mimeType: "audio/flac" };
       var dashDuration = durationMs(requested);
@@ -575,104 +912,22 @@
 
     if (!answer.codec || (!answer.bitDepth && !answer.sampleRate)) {
       var quality = text(stream.quality);
-      var label = "Eclipse Music";
-      if (quality) label += " · " + quality;
-      else if (format) label += " · " + format.toUpperCase();
+      var label = (run && run.label) || "Eclipse Music";
+      if (quality) label += " \u00b7 " + quality;
+      else if (format) label += " \u00b7 " + format.toUpperCase();
       answer.source = label.slice(0, 80);
     }
     return answer;
   }
 
-  function resolveByIsrc(base, requested, manifest) {
-    var isrc = normaliseIsrc(requested.isrc);
-    if (!isrc || !hasResource(manifest.resources, "isrc")) return undefined;
-    var url = addonEndpoint(base, "/resolve-isrc", { isrc: isrc });
-    var result = requestJson(url, REQUEST_TIMEOUT_MS);
-    if (!result.ok) return null;
-    var id = text(result.data.trackId || result.data.id);
-    return id ? { id: id, isrc: isrc } : null;
-  }
-
-  function resolveByIdentity(base, requested, manifest) {
-    if (!hasResource(manifest.resources, "resolve")) return undefined;
-    var url = addonEndpoint(base, "/resolve", {
-      isrc: normaliseIsrc(requested.isrc) || undefined,
-      title: text(requested.title),
-      artist: artistName(requested),
-      durationMs: durationMs(requested) || undefined
-    });
-    var result = requestJson(url, REQUEST_TIMEOUT_MS);
-    if (!result.ok || !result.data.item || !text(result.data.item.id)) return null;
-
-    var item = result.data.item;
-    if (item.type && item.type !== "track") return null;
-    var wantedIsrc = normaliseIsrc(requested.isrc);
-    var returnedIsrc = normaliseIsrc(item.isrc);
-    // Eclipse specifies that a supplied ISRC is the sole identity key.
-    if (wantedIsrc) return wantedIsrc === returnedIsrc ? item : null;
-    if (normalise(item.title) !== normalise(requested.title)) return null;
-    if (normalise(item.artist) !== normalise(artistName(requested))) return null;
-    if (durationMs(requested) && candidateDurationMs(item) &&
-        Math.abs(durationMs(requested) - candidateDurationMs(item)) > 12000) return null;
-    return item;
-  }
-
-  function resolveBySearch(base,requested){
-    var query=(artistName(requested)+" "+text(requested.title)).trim();if(!query)return null;
-    var r=requestJsonRetry(addonEndpoint(base,"/search",{q:query,limit:10,type:"track"}),2200,2);if(!r.ok)return null;
-    var items=trackArrays(r.data),match=chooseIsrcCandidate(requested,items)||chooseArtistTitleCandidate(requested,items)||chooseCleanedCandidate(requested,items);
-    if(match)return match;var expanded=expandedSearchQueries(requested),combined=items.slice(0);
-    for(var i=0;i<expanded.length&&i<3;i++){if(normalize(expanded[i])===normalize(query))continue;
-      var er=requestJson(addonEndpoint(base,"/search",{q:expanded[i],limit:10,type:"track"}),1000);
-      if(Number(er.status)===429)break;if(!er.ok)continue;var extra=trackArrays(er.data);
-      for(var j=0;j<extra.length;j++){var dup=false;for(var k=0;k<combined.length;k++)if(text(combined[k]&&combined[k].id)===text(extra[j]&&extra[j].id)){dup=true;break;}
-        if(!dup&&extra[j])combined.push(extra[j]);}
-      match=chooseIsrcCandidate(requested,combined)||chooseArtistTitleCandidate(requested,combined)||chooseCleanedCandidate(requested,combined)||chooseExpandedCandidate(requested,combined);
-      if(match)return match;}return null;
-  }
-
-  function fetchStream(base, trackId) {
-    var url = addonEndpoint(base, "/stream/" + encodePathSegment(trackId));
-    var result = requestJsonRetry(url, STREAM_TIMEOUT_MS, 2);
-    return result.ok ? result.data : null;
-  }
-
-  function resolveWithAddon(addon, track) {
-    var base = addon.base;
-    var prepared = takePreparedQueueMatch(track, addon);
-    var manifest = getManifest(base);
-    if (!manifest) return null;
-    if (prepared) return audioAnswer(track, fetchStream(base, prepared.id), prepared.candidate && prepared.candidate.format);
-    var resolved = null;
-    // Use the provider's exact resolver before any search-based guessing.
-    if (normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
-      resolved = resolveByIsrc(base, track, manifest);
-    }
-    if (!resolved && hasResource(manifest.resources, "resolve")) {
-      resolved = resolveByIdentity(base, track, manifest);
-    }
-    if (!resolved && hasResource(manifest.resources, "search")) {
-      resolved = resolveBySearch(base, track);
-    }
-    if (!resolved) return null;
-    if (text(resolved.streamURL)) {
-      return audioAnswer(track, {
-        url: resolved.streamURL, format: resolved.format, headers: resolved.headers,
-        codec: resolved.codec, container: resolved.container, mimeType: resolved.mimeType,
-        expiresAt: resolved.expiresAt, expiresInMs: resolved.expiresInMs
-      }, resolved.format);
-    }
-    if (!text(resolved.id)) return null;
-    return audioAnswer(track, fetchStream(base, resolved.id), resolved.format);
-  }
-
-  function downloadAnswer(track, stream, fallbackFormat, isrcMatched) {
+  function downloadAnswer(track, stream, fallbackFormat, isrcMatched, run) {
     if (!stream) return null;
+    var provider = ((run && run.label) || "Eclipse Music").slice(0, 40);
     var manifestType = text(stream.manifest).toLowerCase();
     if (manifestType === "dash") {
-      var encodedManifest = fetchDashFlacManifest(stream, false);
+      var encodedManifest = fetchDashFlacManifest(stream, false, run);
       if (!encodedManifest) return null;
-      var dashFile = { format: "dash-flac", manifest: encodedManifest, provider: "Eclipse Music" };
+      var dashFile = { format: "dash-flac", manifest: encodedManifest, provider: provider };
       var dashHeaders = copyStreamHeaders(stream.headers);
       if (Object.keys(dashHeaders).length) dashFile.headers = dashHeaders;
       if (isrcMatched) dashFile.isrcMatched = true;
@@ -684,7 +939,7 @@
     var format = text(stream.format || fallbackFormat).toLowerCase();
     if (format === "mp4" || format === "aac" || format === "alac") format = "m4a";
     if (format !== "flac" && format !== "m4a" && format !== "mp3") return null;
-    var file = { url: text(stream.url), format: format, provider: "Eclipse Music" };
+    var file = { url: text(stream.url), format: format, provider: provider };
     var headers = copyStreamHeaders(stream.headers);
     if (Object.keys(headers).length) file.headers = headers;
     var bitDepth = Number(stream.bitDepth);
@@ -697,80 +952,272 @@
     return file;
   }
 
-  function resolveDownloadWithAddon(addon, track) {
-    var base = addon.base;
-    var manifest = getManifest(base);
-    if (!manifest) return null;
+  // The requested quality decides which kind of file goes first. Within a kind
+  // the add-on order stays as the user set it. "small" prefers files that need
+  // no re-encoding on the phone; the other levels prefer lossless.
+  function fileRank(file, quality) {
+    var lossless = file.format === "flac" || file.format === "dash-flac";
+    if (quality === "small") return lossless ? 1 : 0;
+    if (!lossless) return 2;
+    if (quality === "hi-res") {
+      return (Number(file.bitDepth) > 16 || Number(file.sampleRate) > 48000) ? 0 : 1;
+    }
+    return 0;
+  }
 
+  function orderDownloadFiles(files, quality) {
+    var seen = {};
+    var unique = [];
+    files.forEach(function (file) {
+      var key = file.url || file.manifest;
+      if (!key || seen[key]) return;
+      seen[key] = true;
+      unique.push(file);
+    });
+    return unique
+      .map(function (file, index) { return { file: file, index: index, rank: fileRank(file, quality) }; })
+      .sort(function (a, b) { return a.rank - b.rank || a.index - b.index; })
+      .map(function (entry) { return entry.file; });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Resolving a track on one add-on
+  // ---------------------------------------------------------------------------
+
+  function resolveByIsrc(run, requested, manifest) {
+    var isrc = normaliseIsrc(requested.isrc);
+    if (!isrc || !hasResource(manifest.resources, "isrc")) return null;
+    var result = requestJson(addonEndpoint(run.base, "/resolve-isrc", { isrc: isrc }), ISRC_TIMEOUT_MS, run.budget);
+    if (!result.ok) { noteResult(run, "isrc", result); return null; }
+    var id = text(result.data.trackId || result.data.id);
+    if (!id) { note(run, "isrc-miss"); return null; }
+    return { id: id, isrc: isrc };
+  }
+
+  function resolveByIdentity(run, requested, manifest) {
+    if (!hasResource(manifest.resources, "resolve")) return null;
+    var url = addonEndpoint(run.base, "/resolve", {
+      isrc: normaliseIsrc(requested.isrc) || undefined,
+      title: text(requested.title),
+      artist: artistName(requested),
+      durationMs: durationMs(requested) || undefined
+    });
+    var result = requestJson(url, IDENTITY_TIMEOUT_MS, run.budget);
+    if (!result.ok) { noteResult(run, "identity", result); return null; }
+    var item = result.data.item;
+    if (!item || !text(item.id)) { note(run, "identity-miss"); return null; }
+    if (item.type && item.type !== "track") { note(run, "identity-not-track"); return null; }
+
+    var wantedIsrc = normaliseIsrc(requested.isrc);
+    // Eclipse specifies that a supplied ISRC is the sole identity key.
+    if (wantedIsrc) {
+      if (wantedIsrc === normaliseIsrc(item.isrc)) return item;
+      note(run, "identity-isrc-mismatch");
+      return null;
+    }
+    var titleOk = !!normalize(requested.title) && (
+      normalize(requested.title) === normalize(candidateTitle(item)) ||
+      cleanTitleForMatch(requested.title) === cleanTitleForMatch(candidateTitle(item)));
+    var artistOk = artistMatches(requested, item) || cleanedArtistMatches(requested, item);
+    if (!titleOk || !artistOk || !durationAcceptable(requested, item)) {
+      note(run, "identity-mismatch");
+      return null;
+    }
+    return item;
+  }
+
+  function resolveBySearch(run, requested) {
+    var query = (artistName(requested) + " " + text(requested.title)).trim();
+    if (!query) return null;
+    var first = requestJsonRetry(addonEndpoint(run.base, "/search", { q: query, limit: 10, type: "track" }),
+      SEARCH_TIMEOUT_MS, run.budget, 2);
+    if (!first.ok) { noteResult(run, "search", first); return null; }
+    var items = trackArrays(first.data);
+    var match = selectFromSearch(requested, items);
+    if (match) return match;
+
+    var expanded = expandedSearchQueries(requested);
+    var combined = items.slice(0);
+    var known = {};
+    items.forEach(function (item) { if (validCandidate(item)) known[text(item.id)] = true; });
+    for (var i = 0; i < expanded.length && i < 3; i += 1) {
+      if (normalize(expanded[i]) === normalize(query)) continue;
+      if (run.budget.left() < 2000) break;
+      var extra = requestJson(addonEndpoint(run.base, "/search", { q: expanded[i], limit: 10, type: "track" }),
+        EXPANDED_SEARCH_TIMEOUT_MS, run.budget);
+      if (Number(extra.status) === 429 || extra.error === "budget" || extra.error === "rate-limit-local") {
+        noteResult(run, "search-expanded", extra);
+        break;
+      }
+      if (!extra.ok) continue;
+      var more = trackArrays(extra.data);
+      for (var j = 0; j < more.length; j += 1) {
+        if (!validCandidate(more[j]) || known[text(more[j].id)]) continue;
+        known[text(more[j].id)] = true;
+        combined.push(more[j]);
+      }
+      match = selectFromSearch(requested, combined) || chooseExpandedCandidate(requested, combined);
+      if (match) return match;
+    }
+    note(run, "no-match");
+    return null;
+  }
+
+  // The provider's exact resolvers run before any search-based guessing.
+  function resolveTrack(run, track, manifest) {
     var resolved = null;
-    if (normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
-      resolved = resolveByIsrc(base, track, manifest);
+    if (!run.abort && normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
+      resolved = resolveByIsrc(run, track, manifest);
     }
-    if (!resolved && hasResource(manifest.resources, "resolve")) {
-      resolved = resolveByIdentity(base, track, manifest);
+    if (!resolved && !run.abort && hasResource(manifest.resources, "resolve")) {
+      resolved = resolveByIdentity(run, track, manifest);
     }
-    if (!resolved && hasResource(manifest.resources, "search")) {
-      resolved = resolveBySearch(base, track);
+    if (!resolved && !run.abort && hasResource(manifest.resources, "search")) {
+      resolved = resolveBySearch(run, track);
     }
-    if (!resolved) return null;
-    var matchedByIsrc = !!(normaliseIsrc(track.isrc) &&
-      normaliseIsrc(resolved.isrc) === normaliseIsrc(track.isrc));
+    return resolved;
+  }
 
-    var stream = null;
+  function fetchStream(run, trackId) {
+    var url = addonEndpoint(run.base, "/stream/" + encodePathSegment(trackId));
+    var result = requestJsonRetry(url, STREAM_TIMEOUT_MS, run.budget, 2);
+    if (!result.ok) { noteResult(run, "stream", result); return null; }
+    return result.data;
+  }
+
+  // A direct streamURL on the matched item wins; then a stream fetched ahead of
+  // time (if still fresh); then a stream request.
+  function streamForResolved(run, resolved, prefetchedStream) {
     if (text(resolved.streamURL)) {
-      stream = {
+      return {
         url: resolved.streamURL, format: resolved.format, headers: resolved.headers,
         codec: resolved.codec, container: resolved.container, mimeType: resolved.mimeType,
         expiresAt: resolved.expiresAt, expiresInMs: resolved.expiresInMs,
         bitDepth: resolved.bitDepth, sampleRate: resolved.sampleRate, sizeHint: resolved.sizeHint
       };
-    } else if (text(resolved.id)) {
-      stream = fetchStream(base, resolved.id);
     }
-    var file = downloadAnswer(track, stream, resolved.format, matchedByIsrc);
+    if (prefetchedStream) return prefetchedStream;
+    if (!text(resolved.id)) { note(run, "no-stream"); return null; }
+    return fetchStream(run, resolved.id);
+  }
+
+  function readyManifest(run) {
+    var info = inspectManifest(run.base, run.budget);
+    if (!info.manifest) {
+      note(run, "manifest-" + errorLabel({ error: info.error, status: info.status }));
+      return null;
+    }
+    run.label = text(info.manifest.name).slice(0, 40) || "Eclipse Music";
+    return info.manifest;
+  }
+
+  function resolveWithAddon(run, track) {
+    var manifest = readyManifest(run);
+    if (!manifest) return null;
+
+    var prepared = takePreparedQueueMatch(track, run.addon);
+    if (prepared) {
+      var fresh = prepared.stream && Date.now() - prepared.t < STREAM_REUSE_MS ? prepared.stream : null;
+      var preparedStream = streamForResolved(run, prepared.candidate, fresh);
+      var preparedAnswer = audioAnswer(track, preparedStream, prepared.candidate && prepared.candidate.format, run);
+      if (preparedAnswer) return preparedAnswer;
+      // The prefetched match did not work out: fall through to the normal lookup.
+      note(run, "prepared-failed");
+    }
+
+    var resolved = resolveTrack(run, track, manifest);
+    if (!resolved) return null;
+    var stream = streamForResolved(run, resolved, null);
+    var answer = audioAnswer(track, stream, resolved.format, run);
+    if (!answer && stream) note(run, "stream-unusable");
+    return answer;
+  }
+
+  function resolveDownloadWithAddon(run, track) {
+    var manifest = readyManifest(run);
+    if (!manifest) return null;
+    var resolved = resolveTrack(run, track, manifest);
+    if (!resolved) return null;
+    var matchedByIsrc = !!(normaliseIsrc(track.isrc) &&
+      normaliseIsrc(resolved.isrc) === normaliseIsrc(track.isrc));
+    var stream = streamForResolved(run, resolved, null);
+    var file = downloadAnswer(track, stream, resolved.format, matchedByIsrc, run);
+    if (!file && stream) note(run, "stream-unusable");
     return file ? [file] : null;
   }
+
+  // ---------------------------------------------------------------------------
+  // Settings page: "Test add-on" buttons
+  // ---------------------------------------------------------------------------
 
   function testAddon(index) {
     var base = addonBase(index);
     if (!base) { notify("Add-on " + index + ": enter a valid HTTPS manifest URL first."); return; }
-    var manifestCheck = inspectManifest(base);
-    var manifest = manifestCheck.manifest;
+    var info = inspectManifest(base, null, { fresh: true, timeout: TEST_TIMEOUT_MS, attempts: 3 });
+    var manifest = info.manifest;
     if (!manifest) {
-      notify("Add-on " + index + ": " + connectionFailure("manifest", manifestCheck) + ".");
+      notify("Add-on " + index + ": " + connectionFailure("manifest", info) + ".");
       return;
     }
+    var name = text(manifest.name) || ("Add-on " + index);
     if (!hasResource(manifest.resources, "search")) {
-      notify((text(manifest.name) || ("Add-on " + index)) +
-        ": manifest is valid; no search resource to test.");
+      notify(name + ": manifest is valid; no search resource to test.");
       return;
     }
-    var result = null;
-    for (var attempt = 1; attempt <= 3; attempt++) {
-      result = requestJson(addonEndpoint(base, "/search", {
-        q: TEST_QUERY, limit: 5, type: "track"
-      }), REQUEST_TIMEOUT_MS);
-      if (result.ok) break;
-      // Retry only transient failures. A 403/404 is a provider response, not
-      // a transient connection problem, so repeating it cannot help.
-      if ([0, 408, 425, 429, 500, 502, 503, 504].indexOf(Number(result.status) || 0) < 0) break;
-    }
+    var result = requestJsonRetry(addonEndpoint(base, "/search", {
+      q: TEST_QUERY, limit: 5, type: "track"
+    }), TEST_TIMEOUT_MS, null, 3);
     if (!result || !result.ok) {
-      notify((text(manifest.name) || ("Add-on " + index)) +
-        ": manifest OK, but " + connectionFailure("search", result) +
-        " (search endpoint).");
+      notify(name + ": manifest OK, but " + connectionFailure("search", result) + " (search endpoint).");
       return;
     }
-    notify((text(manifest.name) || ("Add-on " + index)) +
-      ": connection test passed (" + trackArrays(result.data).length + " tracks returned).");
+    notify(name + ": connection test passed (" + trackArrays(result.data).length + " tracks returned).");
   }
 
+  // ---------------------------------------------------------------------------
+  // Hooks
+  // ---------------------------------------------------------------------------
+
+  // Reports whether any configured add-on answers. Cached manifests answer
+  // instantly; the rest are probed in parallel inside the host's 5 s budget.
   myspoti.provide("status", function () {
     var addons = configuredAddons();
-    if (!addons.length) return { live: false, detail: "Add at least one enabled HTTPS Eclipse add-on URL in Stream Bridge settings." };
-    for (var i = 0; i < addons.length; i += 1) {
-      if (getManifest(addons[i].base)) return { live: true };
+    if (!addons.length) {
+      return { live: false, detail: "Add at least one enabled HTTPS Eclipse add-on URL in Stream Bridge settings." };
     }
+    var uncached = [];
+    for (var i = 0; i < addons.length; i += 1) {
+      var cached = cachedManifestInfo(addons[i].base);
+      if (cached && cached.manifest) return { live: true };
+      uncached.push(addons[i]);
+    }
+    var budget = newBudget(4200);
+    var probed = 0;
+    if (featureAvailable("http.all")) {
+      for (var start = 0; start < uncached.length && budget.left() >= MIN_REQUEST_MS; start += 4) {
+        var group = uncached.slice(start, start + 4);
+        var results = httpBatchJson(group.map(function (addon) {
+          return addonEndpoint(addon.base, "/manifest.json");
+        }), STATUS_TIMEOUT_MS, budget);
+        var live = false;
+        for (var g = 0; g < group.length; g += 1) {
+          var info = manifestInfoFromResult(results[g]);
+          cacheManifestInfo(group[g].base, results[g], info);
+          if (results[g] && results[g].error !== "budget" && results[g].error !== "rate-limit-local") probed += 1;
+          if (info.manifest) live = true;
+        }
+        if (live) return { live: true };
+      }
+    } else {
+      for (var s = 0; s < uncached.length && budget.left() >= MIN_REQUEST_MS; s += 1) {
+        var single = inspectManifest(uncached[s].base, budget, { fresh: true, timeout: STATUS_TIMEOUT_MS, attempts: 1 });
+        if (single.manifest) return { live: true };
+        if (single.error !== "budget" && single.error !== "rate-limit-local") probed += 1;
+      }
+    }
+    // Nothing could be probed (no time or request budget): that proves nothing,
+    // so give no answer and the extension stays in use.
+    if (!probed) return null;
     return { live: false, detail: "No configured Eclipse add-on is responding. Test each add-on in settings." };
   });
 
@@ -779,11 +1226,26 @@
       if (!track || !text(track.title) || !artistName(track)) return null;
       var addons = configuredAddons();
       if (!addons.length) return null;
-for (var i = 0; i < addons.length; i += 1) {
-        var files = resolveDownloadWithAddon(addons[i], track);
-        if (files && files.length) return files;
-}
-      return null;
+      var ctx = newContext(DOWNLOAD_BUDGET_MS);
+      var files = [];
+      for (var i = 0; i < addons.length; i += 1) {
+        var left = ctx.budget.left();
+        if (left < 2000) { ctx.notes.push("budget"); break; }
+        if (files.length) {
+          // Extra candidates are a bonus: only while time and requests allow.
+          if (files.length >= MAX_DOWNLOAD_CANDIDATES || left < EXTRA_CANDIDATE_MIN_LEFT_MS ||
+              requestsInWindow() > EXTRA_CANDIDATE_MAX_WINDOW) break;
+        }
+        var share = files.length ? Math.min(left, EXTRA_PROVIDER_BUDGET_MS) : providerShare(ctx.budget, addons.length - i);
+        var run = newRun(addons[i], ctx, subBudget(ctx.budget, share));
+        var got = resolveDownloadWithAddon(run, track);
+        if (got && got.length) files = files.concat(got);
+      }
+      if (!files.length) {
+        logFailure(ctx, "no add-on could provide a download");
+        return null;
+      }
+      return orderDownloadFiles(files, text(track.quality).toLowerCase());
     } catch (error) {
       try { myspoti.log("Stream Bridge: configured add-ons could not provide a download."); } catch (ignored) {}
       return null;
@@ -795,10 +1257,14 @@ for (var i = 0; i < addons.length; i += 1) {
       if (!track || !text(track.title) || !artistName(track)) return null;
       var addons = configuredAddons();
       if (!addons.length) return null;
-for (var i = 0; i < addons.length; i += 1) {
-        var answer = resolveWithAddon(addons[i], track);
+      var ctx = newContext(track.ahead ? AUDIO_AHEAD_BUDGET_MS : AUDIO_NOW_BUDGET_MS);
+      for (var i = 0; i < addons.length; i += 1) {
+        if (ctx.budget.left() < 1500) { ctx.notes.push("budget"); break; }
+        var run = newRun(addons[i], ctx, subBudget(ctx.budget, providerShare(ctx.budget, addons.length - i)));
+        var answer = resolveWithAddon(run, track);
         if (answer) return answer;
-}
+      }
+      logFailure(ctx, "no add-on could resolve this track");
       return null;
     } catch (error) {
       try { myspoti.log("Stream Bridge: all configured add-ons failed to resolve this track."); } catch (ignored) {}
@@ -806,11 +1272,37 @@ for (var i = 0; i < addons.length; i += 1) {
     }
   });
 
-  myspoti.on("queue", function(event) { try { prepareUpcomingQueue(event && event.next); } catch(ignored) {} });
+  // Both listeners are guarded: a host without the "queue" event, or a manifest
+  // without the matching action, must not stop the extension from loading.
+  try {
+    myspoti.on("queue", function (event) {
+      try { prepareUpcomingQueue(event && event.next); } catch (ignored) {}
+    });
+  } catch (ignored) {
+    try { myspoti.log("Stream Bridge: queue prefetch is not available in this app."); } catch (ignoredLog) {}
+  }
 
-  myspoti.on("setting", function (event) {
-    if (!event || !event.pressed) return;
-    var match = text(event.key).match(/^addon_([1-5])_test$/);
-    if (match) testAddon(Number(match[1]));
-  });
+  try {
+    myspoti.on("setting", function (event) {
+      if (!event) return;
+      var key = text(event.key);
+      if (event.pressed) {
+        if (key === "clear_cache") {
+          clearCaches();
+          notify("Stream Bridge: cache cleared.");
+          return;
+        }
+        var test = key.match(/^addon_(\d+)_test$/);
+        var index = test ? Number(test[1]) : 0;
+        if (index >= 1 && index <= ADDON_COUNT) {
+          try { testAddon(index); } catch (ignored) { notify("Add-on " + index + ": the test could not run."); }
+        }
+        return;
+      }
+      // A changed URL or switch: forget what was cached for the old value.
+      if (/^addon_\d+_(?:url|enabled)$/.test(key)) clearCaches();
+    });
+  } catch (ignored) {
+    try { myspoti.log("Stream Bridge: settings events are not available in this app."); } catch (ignoredLog) {}
+  }
 }());
