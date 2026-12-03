@@ -1257,15 +1257,7 @@
       var ctx = newContext(track.ahead ? AUDIO_AHEAD_BUDGET_MS : AUDIO_NOW_BUDGET_MS);
       for (var pass = 0; pass < 2; pass += 1) {
         if (pass === 1) {
-          // The retry delay is supported on newer hosts. Do not silently retry
-          // immediately on older hosts that lack the sleep utility.
-          if (!featureAvailable("util.sleep") ||
-              !myspoti.util || typeof myspoti.util.sleep !== "function") {
-            ctx.notes.push("retry-sleep-unavailable");
-            break;
-          }
-          if (ctx.budget.left() < 2000) { ctx.notes.push("budget"); break; }
-          myspoti.util.sleep(500);
+          // Retry immediately from the first configured provider.
         }
         for (var i = 0; i < addons.length; i += 1) {
           if (ctx.budget.left() < 1500) { ctx.notes.push("budget"); break; }
