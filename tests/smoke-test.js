@@ -115,6 +115,14 @@ diagnosticRuntime.listeners.setting({ key: 'addon_1_test', pressed: true });
 assert(diagnosticRuntime.notifications.some(n => n.includes('manifest HTTP 401')), 'connection test should report manifest HTTP status');
 assert(!diagnosticRuntime.notifications.some(n => n.includes('bad.example')), 'connection test must not expose provider URLs');
 
+const fifthSlotRuntime = makeRuntime({ addon_5_url: 'https://five.example/manifest.json' }, url => {
+  if (url === 'https://five.example/manifest.json') return { data: { id: 'five', name: 'Provider Five', resources: ['search'] } };
+  if (url.startsWith('https://five.example/search?')) return { data: { tracks: [] } };
+  return null;
+});
+fifthSlotRuntime.listeners.setting({ key: 'addon_5_test', pressed: true });
+assert(fifthSlotRuntime.notifications.some(n => n.includes('Provider Five') && n.includes('passed')), 'fifth add-on slot should be testable');
+
 const invalidJsonRuntime = makeRuntime({ addon_1_url: 'https://invalid.example/manifest.json' }, url => {
   if (url === 'https://invalid.example/manifest.json') return { status: 200, jsonError: true };
   return null;
