@@ -1,8 +1,8 @@
 {
   "id": "io.github.frasersimpson126.streambridge",
   "name": "Stream Bridge",
-  "version": "1.6.5",
-  "versionCode": 12,
+  "version": "1.6.6",
+  "versionCode": 13,
   "apiVersion": 1,
   "author": "Fraser Simpson",
   "description": "Stream and download tracks through Eclipse Music add-ons",
