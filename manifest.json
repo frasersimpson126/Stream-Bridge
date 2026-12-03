@@ -1,8 +1,8 @@
 {
   "id": "io.github.frasersimpson126.streambridge",
   "name": "Stream Bridge",
-  "version": "1.6.0",
-  "versionCode": 7,
+  "version": "1.6.1",
+  "versionCode": 8,
   "apiVersion": 1,
   "author": "Fraser Simpson",
   "description": "Stream and download tracks through Eclipse Music add-ons",
@@ -36,15 +36,66 @@
     }
   ],
   "settings": [
-    {"key":"addon_1_url","type":"secret","label":"Add-on 1 URL","description":"Eclipse add-on manifest URL, including any token path.","default":""},
-    {"key":"addon_1_enabled","type":"toggle","label":"Enable add-on 1","description":"Include this add-on in automatic fallback order.","default":true},
-    {"key":"addon_1_test","type":"button","label":"Test add-on 1","description":"Tests the connection up to three times."},
-    {"key":"addon_2_url","type":"secret","label":"Add-on 2 URL","description":"Eclipse add-on manifest URL, including any token path.","default":""},
-    {"key":"addon_2_enabled","type":"toggle","label":"Enable add-on 2","description":"Include this add-on in automatic fallback order.","default":true},
-    {"key":"addon_2_test","type":"button","label":"Test add-on 2","description":"Tests the connection up to three times."},
-    {"key":"addon_3_url","type":"secret","label":"Add-on 3 URL","description":"Eclipse add-on manifest URL, including any token path.","default":""},
-    {"key":"addon_3_enabled","type":"toggle","label":"Enable add-on 3","description":"Include this add-on in automatic fallback order.","default":true},
-    {"key":"addon_3_test","type":"button","label":"Test add-on 3","description":"Tests the connection up to three times."},
+    {
+      "key": "addon_1_url",
+      "type": "secret",
+      "label": "Add-on 1 URL",
+      "description": "Eclipse add-on manifest URL, including any token path.",
+      "default": ""
+    },
+    {
+      "key": "addon_1_enabled",
+      "type": "toggle",
+      "label": "Enable add-on 1",
+      "description": "Include this add-on in automatic fallback order.",
+      "default": true
+    },
+    {
+      "key": "addon_1_test",
+      "type": "button",
+      "label": "Test add-on 1",
+      "description": "Tests the connection up to three times."
+    },
+    {
+      "key": "addon_2_url",
+      "type": "secret",
+      "label": "Add-on 2 URL",
+      "description": "Eclipse add-on manifest URL, including any token path.",
+      "default": ""
+    },
+    {
+      "key": "addon_2_enabled",
+      "type": "toggle",
+      "label": "Enable add-on 2",
+      "description": "Include this add-on in automatic fallback order.",
+      "default": true
+    },
+    {
+      "key": "addon_2_test",
+      "type": "button",
+      "label": "Test add-on 2",
+      "description": "Tests the connection up to three times."
+    },
+    {
+      "key": "addon_3_url",
+      "type": "secret",
+      "label": "Add-on 3 URL",
+      "description": "Eclipse add-on manifest URL, including any token path.",
+      "default": ""
+    },
+    {
+      "key": "addon_3_enabled",
+      "type": "toggle",
+      "label": "Enable add-on 3",
+      "description": "Include this add-on in automatic fallback order.",
+      "default": true
+    },
+    {
+      "key": "addon_3_test",
+      "type": "button",
+      "label": "Test add-on 3",
+      "description": "Tests the connection up to three times."
+    },
     {
       "key": "quality",
       "type": "choice",
