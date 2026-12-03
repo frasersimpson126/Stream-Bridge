@@ -61,7 +61,7 @@ const routes = url => {
   if (url.startsWith('https://one.example/user-token/resolve?') && url.includes('key=abc')) {
     return { data: { item: { id: 'resolved-1', type: 'track', isrc: 'GBUM71029604' } } };
   }
-  if (url === 'https://one.example/user-token/stream/resolved-1?key=abc') {
+  if (url.startsWith('https://one.example/user-token/stream/resolved-1?') && url.includes('key=abc') && url.includes('quality=LOSSLESS')) {
     return { data: {
       url: 'https://cdn.example/audio.flac',
       format: 'flac',
@@ -79,7 +79,7 @@ const routes = url => {
     assert(url.includes('quality=LOSSLESS'), 'selected quality should be forwarded to provider endpoints');
     return { data: { tracks: [{ id: 'track-2', title: requested.title, artist: requested.artist, duration: 213, format: 'mp3' }] } };
   }
-  if (url === 'https://two.example/stream/track-2') {
+  if (url.startsWith('https://two.example/stream/track-2?') && url.includes('quality=LOSSLESS')) {
     return { data: { url: 'https://cdn.example/audio.mp3', format: 'mp3', quality: '320kbps' } };
   }
   return null;
@@ -93,14 +93,13 @@ assert(resolved.codec === 'flac' && resolved.mimeType === 'audio/flac', 'should 
 assert(resolved.expiresInMs > 0, 'should convert expiresAt to expiresInMs');
 runtime.listeners.setting({ key: 'addon_2_test', pressed: true });
 assert(runtime.notifications.some(n => n.includes('Provider Two') && n.includes('passed')), 'test button should report provider test result');
-assert(runtime.notifications.some(n => n.includes('Provider Two') && n.includes('passed')), 'test button should report provider test result');
 
 const dashSettings = { addon_1_url: 'https://dash.example/manifest.json', addon_1_enabled: true };
 const mpd = '<MPD><Period><AdaptationSet><Representation codecs="fLaC"><SegmentTemplate initialization="https://cdn.example/init.mp4" media="https://cdn.example/$Number$.m4s"><SegmentTimeline><S d="1000" r="1"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>';
 const dashRuntime = makeRuntime(dashSettings, url => {
   if (url === 'https://dash.example/manifest.json') return { data: { id: 'dash', resources: ['search', 'stream'] } };
   if (url.startsWith('https://dash.example/search?')) return { data: { tracks: [{ id: 'dash-track', title: requested.title, artist: requested.artist, duration: 213, format: 'flac' }] } };
-  if (url === 'https://dash.example/stream/dash-track') return { data: {
+  if (url.startsWith('https://dash.example/stream/dash-track?')) return { data: {
     url: 'https://dash.example/audio.mpd', manifest: 'dash', format: 'flac', codec: 'flac', container: 'fmp4'
   } };
   if (url === 'https://dash.example/audio.mpd') return { body: mpd };
