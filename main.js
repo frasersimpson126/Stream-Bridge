@@ -12,6 +12,7 @@
   var REQUEST_TIMEOUT_MS = 9000;
   var MANIFEST_TIMEOUT_MS = 6000;
   var STREAM_TIMEOUT_MS = 10000;
+  var ADDON_ATTEMPT_TIMEOUT_MS = 1500;
   var TEST_QUERY = "Never Gonna Give You Up Rick Astley";
 
   function text(value) {
@@ -89,9 +90,12 @@
     return resources && typeof resources.indexOf === "function" && resources.indexOf(name) !== -1;
   }
 
-  function requestJson(url, timeoutMs) {
+  function requestJson(url, timeoutMs, deadline) {
     try {
-      var response = myspoti.http.get(url, { timeout: timeoutMs || REQUEST_TIMEOUT_MS, headers: { "Accept": "application/json", "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36" } });
+      var remaining = deadline ? deadline - Date.now() : Infinity;
+      if (remaining <= 0) return { ok: false, status: 0, error: "timeout", data: null, headers: {} };
+      var requestTimeout = Math.min(timeoutMs || REQUEST_TIMEOUT_MS, remaining);
+      var response = myspoti.http.get(url, { timeout: requestTimeout, headers: { "Accept": "application/json", "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36" } });
       if (!response) {
         return { ok: false, status: 0, error: "no-response", data: null, headers: {} };
       }
@@ -113,8 +117,8 @@
     }
   }
 
-  function inspectManifest(base) {
-    var result = requestJson(addonEndpoint(base, "/manifest.json"), MANIFEST_TIMEOUT_MS);
+  function inspectManifest(base, deadline) {
+    var result = requestJson(addonEndpoint(base, "/manifest.json"), MANIFEST_TIMEOUT_MS, deadline);
     if (!result.ok) return { manifest: null, error: result.error || "request-error", status: result.status || 0 };
     var manifest = result.data;
     if (!manifest || !manifest.id || !Array.isArray(manifest.resources)) {
@@ -131,8 +135,8 @@
     return { manifest: manifest, error: null, status: result.status };
   }
 
-  function getManifest(base) {
-    return inspectManifest(base).manifest;
+  function getManifest(base, deadline) {
+    return inspectManifest(base, deadline).manifest;
   }
 
   function connectionFailure(label, result) {
@@ -148,9 +152,9 @@
   }
 
 
-  function requestJsonRetry(url, timeoutMs, attempts) {
+  function requestJsonRetry(url, timeoutMs, attempts, deadline) {
     var result={ok:false,status:0,data:null};
-    for(var i=0;i<(attempts||2);i++){result=requestJson(url,timeoutMs);if(result.ok)return result;
+    for(var i=0;i<(attempts||2);i++){result=requestJson(url,timeoutMs,deadline);if(result.ok)return result;if(deadline&&Date.now()>=deadline)break;
       if([0,408,425,429,500,502,503,504].indexOf(Number(result.status)||0)<0)break;}
     return result;
   }
@@ -501,14 +505,16 @@
     return !!(myspoti.features && myspoti.features.indexOf(name) !== -1);
   }
 
-  function fetchDashFlacManifest(stream, forPlayback) {
+  function fetchDashFlacManifest(stream, forPlayback, deadline) {
     if (!stream || (forPlayback && !featureAvailable("audio.manifest")) ||
         text(stream.manifest).toLowerCase() !== "dash") return null;
     var codec = text(stream.codec || stream.format).toLowerCase();
     var container = text(stream.container).toLowerCase();
     if (codec !== "flac" || container !== "fmp4" || !isWebAudioUrl(stream.url)) return null;
     try {
-      var response = myspoti.http.get(text(stream.url), { timeout: STREAM_TIMEOUT_MS });
+      var remaining = deadline ? deadline - Date.now() : Infinity;
+      if (remaining <= 0) return null;
+      var response = myspoti.http.get(text(stream.url), { timeout: Math.min(STREAM_TIMEOUT_MS, remaining) });
       if (!response || !response.ok || typeof response.body !== "string") return null;
       var mpd = response.body;
       if (!mpd || mpd.length > 1024 * 1024) return null;
@@ -524,11 +530,11 @@
     } catch (ignored) { return null; }
   }
 
-  function audioAnswer(requested, stream, fallbackFormat) {
+  function audioAnswer(requested, stream, fallbackFormat, deadline) {
     if (!stream) return null;
     var manifestType = text(stream.manifest).toLowerCase();
     if (manifestType === "dash") {
-      var encodedManifest = fetchDashFlacManifest(stream, true);
+      var encodedManifest = fetchDashFlacManifest(stream, true, deadline);
       if (!encodedManifest) return null;
       var dashAnswer = { manifest: encodedManifest, mimeType: "audio/flac" };
       var dashDuration = durationMs(requested);
@@ -583,17 +589,17 @@
     return answer;
   }
 
-  function resolveByIsrc(base, requested, manifest) {
+  function resolveByIsrc(base, requested, manifest, deadline) {
     var isrc = normaliseIsrc(requested.isrc);
     if (!isrc || !hasResource(manifest.resources, "isrc")) return undefined;
     var url = addonEndpoint(base, "/resolve-isrc", { isrc: isrc });
-    var result = requestJson(url, REQUEST_TIMEOUT_MS);
+    var result = requestJson(url, REQUEST_TIMEOUT_MS, deadline);
     if (!result.ok) return null;
     var id = text(result.data.trackId || result.data.id);
     return id ? { id: id, isrc: isrc } : null;
   }
 
-  function resolveByIdentity(base, requested, manifest) {
+  function resolveByIdentity(base, requested, manifest, deadline) {
     if (!hasResource(manifest.resources, "resolve")) return undefined;
     var url = addonEndpoint(base, "/resolve", {
       isrc: normaliseIsrc(requested.isrc) || undefined,
@@ -601,7 +607,7 @@
       artist: artistName(requested),
       durationMs: durationMs(requested) || undefined
     });
-    var result = requestJson(url, REQUEST_TIMEOUT_MS);
+    var result = requestJson(url, REQUEST_TIMEOUT_MS, deadline);
     if (!result.ok || !result.data.item || !text(result.data.item.id)) return null;
 
     var item = result.data.item;
@@ -617,13 +623,13 @@
     return item;
   }
 
-  function resolveBySearch(base,requested){
+  function resolveBySearch(base,requested,deadline){
     var query=(artistName(requested)+" "+text(requested.title)).trim();if(!query)return null;
-    var r=requestJsonRetry(addonEndpoint(base,"/search",{q:query,limit:10,type:"track"}),2200,2);if(!r.ok)return null;
+    var r=requestJsonRetry(addonEndpoint(base,"/search",{q:query,limit:10,type:"track"}),2200,2,deadline);if(!r.ok)return null;
     var items=trackArrays(r.data),match=chooseIsrcCandidate(requested,items)||chooseArtistTitleCandidate(requested,items)||chooseCleanedCandidate(requested,items);
     if(match)return match;var expanded=expandedSearchQueries(requested),combined=items.slice(0);
     for(var i=0;i<expanded.length&&i<3;i++){if(normalize(expanded[i])===normalize(query))continue;
-      var er=requestJson(addonEndpoint(base,"/search",{q:expanded[i],limit:10,type:"track"}),1000);
+      var er=requestJson(addonEndpoint(base,"/search",{q:expanded[i],limit:10,type:"track"}),1000,deadline);
       if(Number(er.status)===429)break;if(!er.ok)continue;var extra=trackArrays(er.data);
       for(var j=0;j<extra.length;j++){var dup=false;for(var k=0;k<combined.length;k++)if(text(combined[k]&&combined[k].id)===text(extra[j]&&extra[j].id)){dup=true;break;}
         if(!dup&&extra[j])combined.push(extra[j]);}
@@ -631,28 +637,29 @@
       if(match)return match;}return null;
   }
 
-  function fetchStream(base, trackId) {
+  function fetchStream(base, trackId, deadline) {
     var url = addonEndpoint(base, "/stream/" + encodePathSegment(trackId));
-    var result = requestJsonRetry(url, STREAM_TIMEOUT_MS, 2);
+    var result = requestJsonRetry(url, STREAM_TIMEOUT_MS, 2, deadline);
     return result.ok ? result.data : null;
   }
 
   function resolveWithAddon(addon, track) {
+    var deadline = Date.now() + ADDON_ATTEMPT_TIMEOUT_MS;
     var base = addon.base;
     var prepared = takePreparedQueueMatch(track, addon);
-    var manifest = getManifest(base);
+    var manifest = getManifest(base, deadline);
     if (!manifest) return null;
-    if (prepared) return audioAnswer(track, fetchStream(base, prepared.id), prepared.candidate && prepared.candidate.format);
+    if (prepared) return audioAnswer(track, fetchStream(base, prepared.id, deadline), prepared.candidate && prepared.candidate.format, deadline);
     var resolved = null;
     // Use the provider's exact resolver before any search-based guessing.
     if (normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
-      resolved = resolveByIsrc(base, track, manifest);
+      resolved = resolveByIsrc(base, track, manifest, deadline);
     }
     if (!resolved && hasResource(manifest.resources, "resolve")) {
-      resolved = resolveByIdentity(base, track, manifest);
+      resolved = resolveByIdentity(base, track, manifest, deadline);
     }
     if (!resolved && hasResource(manifest.resources, "search")) {
-      resolved = resolveBySearch(base, track);
+      resolved = resolveBySearch(base, track, deadline);
     }
     if (!resolved) return null;
     if (text(resolved.streamURL)) {
@@ -660,17 +667,17 @@
         url: resolved.streamURL, format: resolved.format, headers: resolved.headers,
         codec: resolved.codec, container: resolved.container, mimeType: resolved.mimeType,
         expiresAt: resolved.expiresAt, expiresInMs: resolved.expiresInMs
-      }, resolved.format);
+      }, resolved.format, deadline);
     }
     if (!text(resolved.id)) return null;
-    return audioAnswer(track, fetchStream(base, resolved.id), resolved.format);
+    return audioAnswer(track, fetchStream(base, resolved.id, deadline), resolved.format, deadline);
   }
 
-  function downloadAnswer(track, stream, fallbackFormat, isrcMatched) {
+  function downloadAnswer(track, stream, fallbackFormat, isrcMatched, deadline) {
     if (!stream) return null;
     var manifestType = text(stream.manifest).toLowerCase();
     if (manifestType === "dash") {
-      var encodedManifest = fetchDashFlacManifest(stream, false);
+      var encodedManifest = fetchDashFlacManifest(stream, false, deadline);
       if (!encodedManifest) return null;
       var dashFile = { format: "dash-flac", manifest: encodedManifest, provider: "Eclipse Music" };
       var dashHeaders = copyStreamHeaders(stream.headers);
@@ -698,8 +705,9 @@
   }
 
   function resolveDownloadWithAddon(addon, track) {
+    var deadline = Date.now() + ADDON_ATTEMPT_TIMEOUT_MS;
     var base = addon.base;
-    var manifest = getManifest(base);
+    var manifest = getManifest(base, deadline);
     if (!manifest) return null;
 
     var resolved = null;
@@ -725,9 +733,9 @@
         bitDepth: resolved.bitDepth, sampleRate: resolved.sampleRate, sizeHint: resolved.sizeHint
       };
     } else if (text(resolved.id)) {
-      stream = fetchStream(base, resolved.id);
+      stream = fetchStream(base, resolved.id, deadline);
     }
-    var file = downloadAnswer(track, stream, resolved.format, matchedByIsrc);
+    var file = downloadAnswer(track, stream, resolved.format, matchedByIsrc, deadline);
     return file ? [file] : null;
   }
 
@@ -779,10 +787,12 @@
       if (!track || !text(track.title) || !artistName(track)) return null;
       var addons = configuredAddons();
       if (!addons.length) return null;
-for (var i = 0; i < addons.length; i += 1) {
-        var files = resolveDownloadWithAddon(addons[i], track);
-        if (files && files.length) return files;
-}
+      for (var pass = 0; pass < 2; pass += 1) {
+        for (var i = 0; i < addons.length; i += 1) {
+          var files = resolveDownloadWithAddon(addons[i], track);
+          if (files && files.length) return files;
+        }
+      }
       return null;
     } catch (error) {
       try { myspoti.log("Stream Bridge: configured add-ons could not provide a download."); } catch (ignored) {}
@@ -795,10 +805,12 @@ for (var i = 0; i < addons.length; i += 1) {
       if (!track || !text(track.title) || !artistName(track)) return null;
       var addons = configuredAddons();
       if (!addons.length) return null;
-for (var i = 0; i < addons.length; i += 1) {
-        var answer = resolveWithAddon(addons[i], track);
-        if (answer) return answer;
-}
+      for (var pass = 0; pass < 2; pass += 1) {
+        for (var i = 0; i < addons.length; i += 1) {
+          var answer = resolveWithAddon(addons[i], track);
+          if (answer) return answer;
+        }
+      }
       return null;
     } catch (error) {
       try { myspoti.log("Stream Bridge: all configured add-ons failed to resolve this track."); } catch (ignored) {}
