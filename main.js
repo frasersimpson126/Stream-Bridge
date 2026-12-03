@@ -37,7 +37,18 @@
   }
 
   function addonEndpoint(base, path, params) {
-    var query = params ? myspoti.query(params) : "";
+    var endpointParams = {};
+    if (params && typeof params === "object") {
+      for (var key in params) {
+        if (Object.prototype.hasOwnProperty.call(params, key)) endpointParams[key] = params[key];
+      }
+    }
+    // Eclipse addon settings are query parameters on provider requests. Keep
+    // the manifest request clean; providers that do not use quality can ignore it.
+    if (path !== "/manifest.json") {
+      endpointParams.quality = text(setting("quality")) || "HI_RES_LOSSLESS";
+    }
+    var query = Object.keys(endpointParams).length ? myspoti.query(endpointParams) : "";
     var tokenQuery = addonQueryByBase[base] || "";
     if (tokenQuery) query = query ? query + "&" + tokenQuery : tokenQuery;
     return base + path + (query ? "?" + query : "");
@@ -86,30 +97,59 @@
   function requestJson(url, timeoutMs) {
     try {
       var response = myspoti.http.get(url, { timeout: timeoutMs || REQUEST_TIMEOUT_MS });
-      if (!response || !response.ok) {
-        return { ok: false, status: response ? response.status : 0, data: null, headers: response && response.headers || {} };
+      if (!response) {
+        return { ok: false, status: 0, error: "no-response", data: null, headers: {} };
       }
-      var payload = response.json();
+      if (!response.ok) {
+        return { ok: false, status: Number(response.status) || 0, error: "http-error", data: null, headers: response.headers || {} };
+      }
+      var payload;
+      try { payload = response.json(); }
+      catch (parseError) {
+        return { ok: false, status: Number(response.status) || 0, error: "invalid-json", data: null, headers: response.headers || {} };
+      }
       if (!payload || typeof payload !== "object") {
-        return { ok: false, status: response.status, data: null, headers: response.headers || {} };
+        return { ok: false, status: Number(response.status) || 0, error: "invalid-json", data: null, headers: response.headers || {} };
       }
-      return { ok: true, status: response.status, data: payload, headers: response.headers || {} };
+      return { ok: true, status: Number(response.status) || 200, error: null, data: payload, headers: response.headers || {} };
     } catch (error) {
-      // Avoid logging exception text: some add-on URLs include user tokens.
-      return { ok: false, status: 0, data: null, headers: {} };
+      // Never include exception text: provider URLs can contain private tokens.
+      return { ok: false, status: 0, error: "request-error", data: null, headers: {} };
     }
   }
 
-  function getManifest(base) {
+  function inspectManifest(base) {
     var result = requestJson(addonEndpoint(base, "/manifest.json"), MANIFEST_TIMEOUT_MS);
-    if (!result.ok) return null;
+    if (!result.ok) return { manifest: null, error: result.error || "request-error", status: result.status || 0 };
     var manifest = result.data;
-    if (!manifest || !manifest.id || !Array.isArray(manifest.resources)) return null;
-    if (!hasResource(manifest.resources, "stream")) return null;
+    if (!manifest || !manifest.id || !Array.isArray(manifest.resources)) {
+      return { manifest: null, error: "invalid-manifest", status: result.status };
+    }
+    if (!hasResource(manifest.resources, "stream")) {
+      return { manifest: null, error: "missing-stream-resource", status: result.status };
+    }
     if (!hasResource(manifest.resources, "search") &&
         !hasResource(manifest.resources, "resolve") &&
-        !hasResource(manifest.resources, "isrc")) return null;
-    return manifest;
+        !hasResource(manifest.resources, "isrc")) {
+      return { manifest: null, error: "missing-lookup-resource", status: result.status };
+    }
+    return { manifest: manifest, error: null, status: result.status };
+  }
+
+  function getManifest(base) {
+    return inspectManifest(base).manifest;
+  }
+
+  function connectionFailure(label, result) {
+    var error = result && result.error || "request-error";
+    var status = Number(result && result.status) || 0;
+    if (error === "invalid-json") return label + " returned invalid JSON" + (status ? " (HTTP " + status + ")" : "") + ".";
+    if (error === "invalid-manifest") return "manifest JSON is missing required fields" + (status ? " (HTTP " + status + ")" : "") + ".";
+    if (error === "missing-stream-resource") return "manifest is missing the stream resource.";
+    if (error === "missing-lookup-resource") return "manifest needs search, resolve or isrc resource.";
+    if (error === "http-error") return label + " HTTP " + (status || "error") + ".";
+    if (error === "no-response") return label + " returned no response.";
+    return label + " request failed (network/timeout).";
   }
 
 
@@ -697,23 +737,31 @@
   }
 
   function testAddon(index) {
-    var base=addonBase(index);if(!base){notify("Add-on "+index+": enter a valid HTTPS manifest URL first.");return;}
-    var manifest=null,result=null;
+    var base = addonBase(index);
+    if (!base) { notify("Add-on " + index + ": enter a valid HTTPS manifest URL first."); return; }
+    var manifest = null, result = null, manifestCheck = null;
     for (var attempt = 1; attempt <= 3; attempt++) {
-      manifest = getManifest(base);
-      if (manifest) {
-        if (hasResource(manifest.resources, "search")) {
-          result = requestJson(addonEndpoint(base, "/search", { q: TEST_QUERY, limit: 5, type: "track" }), REQUEST_TIMEOUT_MS);
-          if (result.ok && trackArrays(result.data).length >= 0) break;
-        } else { result = { ok: true }; break; }
+      manifestCheck = inspectManifest(base);
+      manifest = manifestCheck.manifest;
+      if (!manifest) continue;
+      if (hasResource(manifest.resources, "search")) {
+        result = requestJson(addonEndpoint(base, "/search", { q: TEST_QUERY, limit: 5, type: "track" }), REQUEST_TIMEOUT_MS);
+        if (result.ok) break;
+      } else {
+        result = { ok: true, data: {} };
+        break;
       }
-      manifest = null;
     }
-    if (!manifest) { notify("Add-on " + index + ": manifest test failed after 3 attempts. Check URL and token."); return; }
+    if (!manifest) {
+      notify("Add-on " + index + ": " + connectionFailure("manifest", manifestCheck) + " (3 attempts).");
+      return;
+    }
     if (hasResource(manifest.resources, "search") && (!result || !result.ok)) {
-      notify("Add-on " + index + ": search test failed after 3 attempts. Check the provider response."); return;
+      notify("Add-on " + index + ": " + connectionFailure("search", result) + " (3 attempts).");
+      return;
     }
-    notify((text(manifest.name)||("Add-on "+index))+": connection test passed ("+trackArrays(result.data).length+" tracks returned).");
+    notify((text(manifest.name) || ("Add-on " + index)) +
+      ": connection test passed (" + trackArrays(result && result.data).length + " tracks returned).");
   }
 
   myspoti.provide("status", function () {
