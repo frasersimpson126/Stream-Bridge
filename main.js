@@ -144,7 +144,7 @@
     preparedQueueMatches={};var pending=tracks.slice(0),addons=configuredAddons();
     for(var ai=0;ai<addons.length&&pending.length;ai++){var addon=addons[ai],manifest=getManifest(addon.base);
       if(!manifest||!hasResource(manifest.resources,"search"))continue;
-      var urls=pending.map(function(t){return addon.base+"/search?"+myspoti.query({q:t.artist+" "+t.title,limit:10,type:"track"});}),responses=[];
+      var urls=pending.map(function(t){return addonEndpoint(addon.base,"/search",{q:t.artist+" "+t.title,limit:10,type:"track"});}),responses=[];
       for(var st=0;st<urls.length;st+=4)responses=responses.concat(httpBatchJson(urls.slice(st,st+4),450));
       var matched=[],remain=[];
       for(var j=0;j<pending.length;j++){var items=responses[j]&&responses[j].status===200?trackArrays(responses[j].data):[];
@@ -152,7 +152,7 @@
         if(!c){remain.push(pending[j]);continue;}
         var entry={addonIndex:addon.index,id:String(c.id),isrcMatched:!!(pending[j].isrc&&text(c.isrc).toUpperCase()===text(pending[j].isrc).toUpperCase()),candidate:c};
         preparedQueueMatches[pending[j].uri]=entry;matched.push(entry);}
-      pending=remain;var streamUrls=matched.map(function(x){return addon.base+"/stream/"+encodePathSegment(x.id);});
+      pending=remain;var streamUrls=matched.map(function(x){return addonEndpoint(addon.base,"/stream/"+encodePathSegment(x.id));});
       for(var k=0;k<streamUrls.length;k+=4)httpBatchJson(streamUrls.slice(k,k+4),450);
     }
   }
@@ -466,6 +466,30 @@
     return !!(myspoti.features && myspoti.features.indexOf(name) !== -1);
   }
 
+  function fetchDashFlacManifest(stream) {
+    if (!stream || !featureAvailable("audio.manifest") ||
+        text(stream.manifest).toLowerCase() !== "dash") return null;
+    var codec = text(stream.codec || stream.format).toLowerCase();
+    var container = text(stream.container).toLowerCase();
+    if (codec !== "flac" || container !== "fmp4") return null;
+    if (!isWebAudioUrl(stream.url)) return null;
+    try {
+      var response = myspoti.http.get(text(stream.url), { timeout: STREAM_TIMEOUT_MS });
+      if (!response || !response.ok || typeof response.body !== "string") return null;
+      var mpd = response.body;
+      if (!mpd || mpd.length > 1024 * 1024) return null;
+      if (!/<SegmentTemplate\\b/i.test(mpd) || !/<SegmentTimeline\\b/i.test(mpd) ||
+          mpd.indexOf("$Number$") < 0) return null;
+      var template = mpd.match(/<SegmentTemplate\\b[^>]*>/i);
+      if (!template) return null;
+      var init = template[0].match(/initialization=["']([^"']+)["']/i);
+      var media = template[0].match(/media=["']([^"']+)["']/i);
+      if (!init || !media || !/^https:\\/\\//i.test(init[1]) || !/^https:\\/\\//i.test(media[1])) return null;
+      if (!myspoti.util || typeof myspoti.util.base64Encode !== "function") return null;
+      return myspoti.util.base64Encode(mpd);
+    } catch (ignored) { return null; }
+  }
+
   function audioAnswer(requested, stream, fallbackFormat) {
     if (!stream || !isWebAudioUrl(stream.url)) return null;
     if (/\.(m3u8|mpd)(?:[?#]|$)/i.test(text(stream.url))) return null;
@@ -487,7 +511,7 @@
     var codec = text(stream.codec).toLowerCase();
     if (!codec && (format === "mp3" || format === "flac" || format === "aac")) codec = format;
     var mimeType = mimeFor(format, codec, container);
-    if (mimeType) answer.mimeType = mimeType;
+    if (mimeType && !answer.mimeType) answer.mimeType = mimeType;
 
     // Do not claim that an M4A container is a particular codec (AAC vs ALAC).
     if (/^(flac|aac|he-aac|alac|mp3|opus|vorbis|eac3_joc)$/.test(codec)) answer.codec = codec;
