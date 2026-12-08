@@ -248,7 +248,6 @@
       run.abort = true;
     }
   }
-
   function logFailure(ctx, summary) {
     try {
       var detail = ctx.notes.join(", ").slice(0, 1500);
@@ -497,8 +496,7 @@
     for (var i = 0; i < wanted.length; i += 1) {
       if (found.indexOf(wanted[i]) >= 0) return true;
     }
-    return false;
-  }
+    return false;  }
 
   function cleanArtistForMatch(value) {
     return normalize(value).replace(/\b(?:feat|ft|featuring)\b.*$/, "").replace(/^the /, "").trim();
@@ -747,8 +745,7 @@
   // Looks up the next one or two songs on the preferred add-ons and warms their
   // stream endpoints. Best effort: it stays small and quiet so it can never use
   // up the request budget that real playback needs.
-  function prepareUpcomingQueue(nextItems) {
-    if (!featureAvailable("http.all")) return;
+  function prepareUpcomingQueue(nextItems) {    if (!featureAvailable("http.all")) return;
     var raw = Array.isArray(nextItems) ? nextItems : [];
     var tracks = [];
     var seen = {};
@@ -997,8 +994,7 @@
   function orderDownloadFiles(files, quality) {
     var seen = {};
     var unique = [];
-    files.forEach(function (file) {
-      var key = file.url || file.manifest;
+    files.forEach(function (file) {      var key = file.url || file.manifest;
       if (!key || seen[key]) return;
       seen[key] = true;
       unique.push(file);
@@ -1029,7 +1025,11 @@
       isrc: normaliseIsrc(requested.isrc) || undefined,
       title: text(requested.title),
       artist: artistName(requested),
-      durationMs: durationMs(requested) || undefined
+      durationMs: durationMs(requested) || undefined,
+      quality: "Max",
+      exactQuality: false,
+      hideExplicit: false,
+      coverQuality: 1024
     });
     var result = requestJson(url, IDENTITY_TIMEOUT_MS, run.budget);
     if (!result.ok) { noteResult(run, "identity", result); return null; }
@@ -1193,8 +1193,30 @@
       return;
     }
     var name = text(manifest.name) || ("Add-on " + index);
+
+    // Prefer the identity resolver when available. Some add-ons expose a
+    // working /resolve endpoint while their /search endpoint is restricted.
+    if (hasResource(manifest.resources, "resolve")) {
+      var resolved = requestJsonRetry(addonEndpoint(base, "/resolve", {
+        title: "Never Gonna Give You Up",
+        artist: "Rick Astley",
+        quality: "Max",
+        exactQuality: false,
+        hideExplicit: false,
+        coverQuality: 1024
+      }), TEST_TIMEOUT_MS, null, 3);
+      if (resolved && resolved.ok) {
+        notify(name + ": connection test passed (resolve endpoint responded).");
+        return;
+      }
+      if (!hasResource(manifest.resources, "search")) {
+        notify(name + ": manifest OK, but " + connectionFailure("resolve", resolved) + " (resolve endpoint).");
+        return;
+      }
+    }
+
     if (!hasResource(manifest.resources, "search")) {
-      notify(name + ": manifest is valid; no search resource to test.");
+      notify(name + ": manifest is valid; no search or resolve resource to test.");
       return;
     }
     var result = requestJsonRetry(addonEndpoint(base, "/search", {
@@ -1247,8 +1269,7 @@
         if (single.manifest) return { live: true };
         if (single.error !== "budget" && single.error !== "rate-limit-local") probed += 1;
       }
-    }
-    // Nothing could be probed (no time or request budget): that proves nothing,
+    }    // Nothing could be probed (no time or request budget): that proves nothing,
     // so give no answer and the extension stays in use.
     if (!probed) return null;
     return { live: false, detail: "No configured Eclipse add-on is responding. Test each add-on in settings." };
