@@ -1257,7 +1257,7 @@
       var ctx = newContext(track.ahead ? AUDIO_AHEAD_BUDGET_MS : AUDIO_NOW_BUDGET_MS);
       for (var i = 0; i < addons.length; i += 1) {
         if (ctx.budget.left() < 1500) { ctx.notes.push("budget"); break; }
-        var run = newRun(addons[i], ctx, subBudget(ctx.budget, providerShare(ctx.budget, addons.length - i)));
+        var run = newRun(addons[i], ctx, subBudget(ctx.budget, 2000));
         var answer = resolveWithAddon(run, track);
         if (answer) return answer;
       }
