@@ -1,8 +1,8 @@
 {
   "id": "io.github.frasersimpson126.streambridge",
   "name": "Stream Bridge",
-  "version": "1.7.5",
-  "versionCode": 19,
+  "version": "1.8.0",
+  "versionCode": 20,
   "apiVersion": 1,
   "author": "Fraser Simpson",
   "description": "Stream and download tracks through Eclipse Music add-ons",
@@ -14,9 +14,10 @@
     {
       "name": "network",
       "hosts": [
-        "*"
+        "*",
+        "api.eclipsemusic.app"
       ],
-      "why": "Connects to the Eclipse"
+      "why": "Connects to Eclipse add-ons and obtains short-lived access tokens."
     },
     {
       "name": "settings.page",
@@ -31,11 +32,18 @@
       "why": "Reports test."
     },
     {
+      "name": "storage",
+      "why": "Caches short-lived Eclipse add-on access tokens locally."
+    },
+    {
       "name": "download.source",
       "why": "Finds audio files for offline downloads"
     }
   ],
   "settings": [
+    { "key": "eclipse_session", "type": "secret", "label": "Eclipse session token (paste monthly)", "description": "Paste the session JWT from DevTools Network request headers (Authorization: Bearer ...). Never share it.", "default": "" },
+    { "key": "eclipse_client_platform", "type": "text", "label": "Eclipse client platform", "description": "Client platform header; normally web.", "default": "web" },
+    { "key": "eclipse_session_test", "type": "button", "label": "Check Eclipse session", "description": "Validates the session by requesting an access token for a configured add-on." },
     {
       "key": "addon_1_url",
       "type": "secret",
@@ -43,6 +51,7 @@
       "description": "Eclipse add-on manifest URL, including any token path.",
       "default": ""
     },
+    { "key": "addon_1_id", "type": "text", "label": "Add-on 1 ID override", "description": "Optional. Normally read from the add-on manifest.", "default": "" },
     {
       "key": "addon_1_enabled",
       "type": "toggle",
@@ -63,6 +72,7 @@
       "description": "Eclipse add-on manifest URL, including any token path.",
       "default": ""
     },
+    { "key": "addon_2_id", "type": "text", "label": "Add-on 2 ID override", "description": "Optional. Normally read from the add-on manifest.", "default": "" },
     {
       "key": "addon_2_enabled",
       "type": "toggle",
@@ -83,6 +93,7 @@
       "description": "Eclipse add-on manifest URL, including any token path.",
       "default": ""
     },
+    { "key": "addon_3_id", "type": "text", "label": "Add-on 3 ID override", "description": "Optional. Normally read from the add-on manifest.", "default": "" },
     {
       "key": "addon_3_enabled",
       "type": "toggle",
@@ -103,6 +114,7 @@
       "description": "Eclipse add-on manifest URL, including any token path.",
       "default": ""
     },
+    { "key": "addon_4_id", "type": "text", "label": "Add-on 4 ID override", "description": "Optional. Normally read from the add-on manifest.", "default": "" },
     {
       "key": "addon_4_enabled",
       "type": "toggle",
@@ -123,6 +135,7 @@
       "description": "Eclipse add-on manifest URL, including any token path.",
       "default": ""
     },
+    { "key": "addon_5_id", "type": "text", "label": "Add-on 5 ID override", "description": "Optional. Normally read from the add-on manifest.", "default": "" },
     {
       "key": "addon_5_enabled",
       "type": "toggle",
