@@ -18,7 +18,7 @@ Orpheon audio-source and download-source extension that bridges up to five Eclip
 3. Optionally paste an Eclipse session JWT in **Eclipse session token**. Find it in browser DevTools → Network → filter `addon-access` → open the token request → Request Headers → copy the value after `Bearer `. Do not share the token or HAR files. The session JWT expires after about 30 days; replace it monthly.
 4. Press **Test add-on N**. It checks the manifest and, when supported, the authenticated `/resolve` endpoint. A real playback is the definitive test.
 5. Add-on ID is read from the manifest; use the per-add-on override only if necessary.
-4. Put your preferred add-on in Add-on 1, the next in Add-on 2, and so on.
+6. Put your preferred add-on in Add-on 1, the next in Add-on 2, and so on.
 
 Changing an add-on URL, ID or switch clears its cached data. Eclipse access tokens are short-lived and cached separately for each add-on. The session JWT is kept only in the secret setting; it is never copied into extension storage or logs.
 
