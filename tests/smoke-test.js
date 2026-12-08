@@ -8,8 +8,10 @@ function makeRuntime(settings, handler) {
   const listeners = {};
   const notifications = [];
   const logs = [];
+  const storage = {};
   const context = {
     Date,
+    Buffer,
     encodeURIComponent,
     isFinite,
     Object,
@@ -17,9 +19,19 @@ function makeRuntime(settings, handler) {
       settings: { get: key => settings[key] },
       features: ['audio.expires', 'audio.manifest'],
       query: obj => Object.keys(obj).filter(k => obj[k] !== undefined).map(k => encodeURIComponent(k) + '=' + encodeURIComponent(obj[k])).join('&'),
-      util: { base64Encode: value => 'base64:' + value },
-      http: { get(url) {
-        const value = handler(url);
+      util: {
+        base64Encode: value => 'base64:' + value,
+        base64Decode: value => Buffer.from(value, 'base64').toString('utf8')
+      },
+      storage: { get: key => storage[key], set: (key, value) => { storage[key] = value; }, remove: key => { delete storage[key]; } },
+      http: {
+        request(options) {
+          const value = handler(options.url, options);
+          if (!value) return { ok: false, status: 404, headers: {}, body: '', json: () => ({}) };
+          return { ok: value.status ? value.status >= 200 && value.status < 300 : true, status: value.status || 200, headers: value.headers || {}, body: value.body || '', json: () => value.data };
+        },
+        get(url, options) {
+        const value = handler(url, options);
         if (!value) return { ok: false, status: 404, headers: {}, body: '', json: () => ({}) };
         return {
           ok: value.status ? value.status >= 200 && value.status < 300 : true,
@@ -28,7 +40,8 @@ function makeRuntime(settings, handler) {
           body: value.body || '',
           json: () => { if (value.jsonError) throw new Error('invalid json'); return value.data; }
         };
-      } },
+        }
+      },
       provide: (name, fn) => { provided[name] = fn; },
       on: (name, fn) => { listeners[name] = fn; },
       notify: message => notifications.push(message),
@@ -130,4 +143,32 @@ const invalidJsonRuntime = makeRuntime({ addon_1_url: 'https://invalid.example/m
 invalidJsonRuntime.listeners.setting({ key: 'addon_1_test', pressed: true });
 assert(invalidJsonRuntime.notifications.some(n => n.includes('invalid JSON') && n.includes('HTTP 200')), 'connection test should distinguish invalid JSON');
 
-console.log('Stream Bridge smoke tests passed: tokenised URLs, resolver-first matching, add-on-managed quality, connection diagnostics, stream headers, expiry, search fallback and DASH-FLAC.');
+const sessionPayload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 30 * 86400 })).toString('base64url');
+const sessionJwt = 'header.' + sessionPayload + '.signature';
+const authSettings = { addon_1_url: 'https://auth.example/manifest.json', addon_1_enabled: true, eclipse_session: 'Bearer ' + sessionJwt, eclipse_client_platform: 'web' };
+const authCalls = [];
+const authRuntime = makeRuntime(authSettings, (url, options) => {
+  authCalls.push({ url, headers: options && options.headers || {}, method: options && options.method });
+  if (url === 'https://auth.example/manifest.json') return { data: { id: 'eclipse-auth-addon', name: 'Authenticated Provider', resources: ['resolve', 'stream'] } };
+  if (url.startsWith('https://api.eclipsemusic.app/api/addon-access/token?addon=eclipse-auth-addon')) return { data: { token: 'ea1.short-lived.access', expiresIn: 300 } };
+  if (url.startsWith('https://auth.example/resolve?')) {
+    if (!options || !options.headers || options.headers['X-Eclipse-Access'] !== 'ea1.short-lived.access') return { status: 401, data: {} };
+    return { data: { item: { id: 'auth-track', type: 'track', isrc: requested.isrc } } };
+  }
+  if (url === 'https://auth.example/stream/auth-track') {
+    assert(options.headers['X-Eclipse-Access'] === 'ea1.short-lived.access', 'protected stream endpoint should receive access token');
+    return { data: { url: 'https://cdn.example/auth.flac', format: 'flac', codec: 'flac', bitDepth: 16, sampleRate: 44100 } };
+  }
+  return null;
+});
+const authAnswer = authRuntime.provided['audio-source'](requested);
+assert(authAnswer && authAnswer.url === 'https://cdn.example/auth.flac', '401 should trigger token minting and authenticated retry');
+const tokenCall = authCalls.find(call => call.url.indexOf('/api/addon-access/token?') >= 0);
+assert(tokenCall && tokenCall.method === 'POST', 'access token should be minted with POST');
+assert(tokenCall.headers.Authorization === 'Bearer ' + sessionJwt, 'session JWT should only be sent to token endpoint');
+const protectedCalls = authCalls.filter(call => call.url.startsWith('https://auth.example/resolve') || call.url.startsWith('https://auth.example/stream/'));
+assert(protectedCalls.some(call => call.headers['X-Eclipse-Access']), 'protected requests should carry X-Eclipse-Access');
+assert(protectedCalls.every(call => call.headers['X-Client-Platform'] === 'web'), 'protected requests should carry client platform');
+assert(!authCalls.some(call => call.url.startsWith('https://cdn.example/')), 'signed audio URL must not pass through auth helper');
+
+console.log('Stream Bridge smoke tests passed: existing add-ons, resolver-first matching, diagnostics, stream headers, expiry, search fallback, DASH-FLAC and Eclipse token auth.');
