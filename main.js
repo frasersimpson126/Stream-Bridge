@@ -369,7 +369,9 @@
     value = value.replace(/^Bearer\\s+/i, "").trim().replace(/^["']|["']$/g, "");
     if (!value || value.split(".").length !== 3) return { error: "missing-or-malformed" };
     try {
-      var payloadText = myspoti.util.base64Decode(value.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"));
+      var encodedPayload = value.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+      while (encodedPayload.length % 4) encodedPayload += "=";
+      var payloadText = myspoti.util.base64Decode(encodedPayload);
       var payload = JSON.parse(payloadText);
       var exp = Number(payload && payload.exp);
       if (!isFinite(exp) || exp <= 0) return { error: "missing-exp" };
@@ -1489,6 +1491,14 @@
         var index = test ? Number(test[1]) : 0;
         if (index >= 1 && index <= ADDON_COUNT) {
           try { testAddon(index); } catch (ignored) { notify("Add-on " + index + ": the test could not run."); }
+        } else if (key === "eclipse_session_test") {
+          var addons = configuredAddons();
+          if (!addons.length) { notify("Add an enabled add-on before checking the Eclipse session."); return; }
+          var info = inspectManifest(addons[0].base, null, { fresh: true, timeout: TEST_TIMEOUT_MS, attempts: 1 });
+          if (!info.manifest) { notify("Eclipse session check: " + connectionFailure("manifest", info) + "."); return; }
+          var id = text(setting("addon_" + addons[0].index + "_id")) || text(info.manifest.id);
+          var checked = mintAccessToken(id, true);
+          notify(checked.ok ? "Eclipse session valid; access token obtained for " + id + "." : "Eclipse session check failed: " + checked.error);
         }
         return;
       }
@@ -1502,16 +1512,7 @@
         accessTokenCache = {};
         authRequiredByAddon = {};
       }
-      if (key === "eclipse_session_test") {
-        var addons = configuredAddons();
-        if (!addons.length) { notify("Add an enabled add-on before checking the Eclipse session."); return; }
-        var info = inspectManifest(addons[0].base, null, { fresh: true, timeout: TEST_TIMEOUT_MS, attempts: 1 });
-        if (!info.manifest) { notify("Eclipse session check: " + connectionFailure("manifest", info) + "."); return; }
-        var id = text(setting("addon_" + addons[0].index + "_id")) || text(info.manifest.id);
-        var checked = mintAccessToken(id, true);
-        notify(checked.ok ? "Eclipse session valid; access token obtained for " + id + "." : "Eclipse session check failed: " + checked.error);
-      }
-    });
+remove unreachable branch    });
   } catch (ignored) {
     try { myspoti.log("Stream Bridge: settings events are not available in this app."); } catch (ignoredLog) {}
   }
