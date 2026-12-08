@@ -112,7 +112,7 @@ const mpd = '<MPD><Period><AdaptationSet><Representation codecs="fLaC"><SegmentT
 const dashRuntime = makeRuntime(dashSettings, url => {
   if (url === 'https://dash.example/manifest.json') return { data: { id: 'dash', resources: ['search', 'stream'] } };
   if (url.startsWith('https://dash.example/search?')) return { data: { tracks: [{ id: 'dash-track', title: requested.title, artist: requested.artist, duration: 213, format: 'flac' }] } };
-  if (url.startsWith('https://dash.example/stream/dash-track?')) return { data: {
+  if (url.startsWith('https://dash.example/stream/dash-track')) return { data: {
     url: 'https://dash.example/audio.mpd', manifest: 'dash', format: 'flac', codec: 'flac', container: 'fmp4'
   } };
   if (url === 'https://dash.example/audio.mpd') return { body: mpd };
@@ -130,7 +130,7 @@ assert(diagnosticRuntime.notifications.some(n => n.includes('manifest HTTP 401')
 assert(!diagnosticRuntime.notifications.some(n => n.includes('bad.example')), 'connection test must not expose provider URLs');
 
 const fifthSlotRuntime = makeRuntime({ addon_5_url: 'https://five.example/manifest.json' }, url => {
-  if (url === 'https://five.example/manifest.json') return { data: { id: 'five', name: 'Provider Five', resources: ['search'] } };
+  if (url === 'https://five.example/manifest.json') return { data: { id: 'five', name: 'Provider Five', resources: ['search', 'stream'] } };
   if (url.startsWith('https://five.example/search?')) return { data: { tracks: [] } };
   return null;
 });
