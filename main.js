@@ -1194,25 +1194,30 @@
     }
     var name = text(manifest.name) || ("Add-on " + index);
 
-    // Prefer the identity resolver when available. Some add-ons expose a
-    // working /resolve endpoint while their /search endpoint is restricted.
+    // If the add-on advertises /resolve, test that route directly. Do not hide
+    // a resolver failure behind a second /search failure: playback tries
+    // /resolve first as well, so its status is the useful diagnostic.
     if (hasResource(manifest.resources, "resolve")) {
       var resolved = requestJsonRetry(addonEndpoint(base, "/resolve", {
-        title: "Never Gonna Give You Up",
-        artist: "Rick Astley",
+        isrc: "QM24S2003584",
+        title: "I'm God",
+        artist: "Clams Casino",
+        durationMs: 277000,
         quality: "Max",
         exactQuality: false,
         hideExplicit: false,
         coverQuality: 1024
       }), TEST_TIMEOUT_MS, null, 3);
       if (resolved && resolved.ok) {
-        notify(name + ": connection test passed (resolve endpoint responded).");
+        var item = resolved.data && resolved.data.item;
+        notify(name + ": resolve endpoint responded" +
+          (item && text(item.id) ? " (track matched)." : " (no match for test track)."));
         return;
       }
-      if (!hasResource(manifest.resources, "search")) {
-        notify(name + ": manifest OK, but " + connectionFailure("resolve", resolved) + " (resolve endpoint).");
-        return;
-      }
+      notify(name + ": manifest OK, but " + connectionFailure("resolve", resolved) +
+        " (resolve endpoint)." +
+        (hasResource(manifest.resources, "search") ? " Search is not being used as a substitute." : ""));
+      return;
     }
 
     if (!hasResource(manifest.resources, "search")) {
