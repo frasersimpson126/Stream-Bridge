@@ -366,7 +366,7 @@
 
   function eclipseSession() {
     var value = text(setting("eclipse_session")).trim().replace(/^["']|["']$/g, "");
-    value = value.replace(/^Bearer\\s+/i, "").trim().replace(/^["']|["']$/g, "");
+    value = value.replace(/^Bearer\s+/i, "").trim().replace(/^["']|["']$/g, "");
     if (!value || value.split(".").length !== 3) return { error: "missing-or-malformed" };
     try {
       var encodedPayload = value.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
