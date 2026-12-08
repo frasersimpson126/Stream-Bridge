@@ -405,7 +405,7 @@
     }
     accessTokenCache[addonId] = cached; return cached;
   }
-  function mintAccessToken(addonId, forceRefresh) {
+  function mintAccessToken(addonId, forceRefresh, budget) {
     if (!addonId) return { ok: false, error: "Add-on ID is missing.", status: 0 };
     if (!forceRefresh) {
       var cached = validCachedAccessToken(addonId);
@@ -415,12 +415,14 @@
     if (!session.token) return { ok: false, error: sessionErrorMessage(session), status: 0 };
     warnSessionExpiry(session);
     if (!canSpend(1)) return { ok: false, error: "Local request limit reached.", status: 0 };
+    var tokenTimeout = effectiveTimeout(TEST_TIMEOUT_MS, budget);
+    if (!tokenTimeout) return { ok: false, error: "Request budget exhausted before token request.", status: 0 };
     spend(1);
     var response;
     try {
       response = myspoti.http.request({
         url: "https://api.eclipsemusic.app/api/addon-access/token?addon=" + encodeURIComponent(addonId),
-        method: "POST", timeout: TEST_TIMEOUT_MS,
+        method: "POST", timeout: tokenTimeout,
         headers: { "Accept": "application/json", "Authorization": "Bearer " + session.token }
       });
     } catch (ignored) { return { ok: false, error: "Eclipse token endpoint network request failed.", status: 0 }; }
@@ -452,16 +454,19 @@
       if (first.status !== 401 && first.status !== 403) return first;
       authRequiredByAddon[addonId] = true;
     }
-    var access = mintAccessToken(addonId, false);
+    var access = mintAccessToken(addonId, false, budget);
     if (!access.ok) return failResult("auth-" + access.error, access.status);
     var headers = { "X-Eclipse-Access": access.token, "X-Client-Platform": text(setting("eclipse_client_platform")) || "web" };
     var retried = requestJson(url, timeoutMs, budget, headers);
     if (retried.status !== 401 && retried.status !== 403) return retried;
     clearAccessToken(addonId);
-    var refreshed = mintAccessToken(addonId, true);
+    var refreshed = mintAccessToken(addonId, true, budget);
     if (!refreshed.ok) return failResult("auth-" + refreshed.error, refreshed.status);
     headers["X-Eclipse-Access"] = refreshed.token;
-    return requestJson(url, timeoutMs, budget, headers);
+    var finalResult = requestJson(url, timeoutMs, budget, headers);
+    if (finalResult.status === 403) return failResult("addon-access-rejected", 403, finalResult.ms);
+    if (finalResult.status === 401) return failResult("addon-access-rejected", 401, finalResult.ms);
+    return finalResult;
   }
   function requestAddonJsonRetry(run, url, timeoutMs, budget, attempts) {
     var result = null, max = attempts || 2;
@@ -544,6 +549,7 @@
     if (error === "invalid-manifest") return "manifest JSON is missing required fields" + (status ? " (HTTP " + status + ")" : "");
     if (error === "missing-stream-resource") return "manifest is missing the stream resource";
     if (error === "missing-lookup-resource") return "manifest needs search, resolve or isrc resource";
+    if (error === "addon-access-rejected") return "Add-on rejected access (possible plan or region restriction)" + (status ? " (HTTP " + status + ")" : "");
     if (error === "http-error") return label + " HTTP " + (status || "error");
     if (error === "no-response") return label + " returned no response";
     return label + " request failed (network/timeout)";
@@ -1328,7 +1334,7 @@
     var addonId = text(setting("addon_" + index + "_id")) || text(manifest.id);
     var testRun = { addonId: addonId, base: base, addon: { index: index } };
     if (text(setting("eclipse_session"))) {
-      var tokenCheck = mintAccessToken(addonId, false);
+      var tokenCheck = mintAccessToken(addonId, false, null);
       if (!tokenCheck.ok) { notify(name + ": manifest OK, but token step failed: " + tokenCheck.error); return; }
       authRequiredByAddon[addonId] = true;
     }
@@ -1497,7 +1503,7 @@
           var info = inspectManifest(addons[0].base, null, { fresh: true, timeout: TEST_TIMEOUT_MS, attempts: 1 });
           if (!info.manifest) { notify("Eclipse session check: " + connectionFailure("manifest", info) + "."); return; }
           var id = text(setting("addon_" + addons[0].index + "_id")) || text(info.manifest.id);
-          var checked = mintAccessToken(id, true);
+          var checked = mintAccessToken(id, true, null);
           notify(checked.ok ? "Eclipse session valid; access token obtained for " + id + "." : "Eclipse session check failed: " + checked.error);
         }
         return;
