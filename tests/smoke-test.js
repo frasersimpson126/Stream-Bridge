@@ -70,7 +70,8 @@ const routes = url => {
   if (url === 'https://one.example/user-token/manifest.json?key=abc') {
     return { data: { id: 'one', name: 'Resolver Provider', resources: ['stream', 'resolve'], settings: [{ key: 'quality', type: 'select', default: 'LOW', options: ['LOW', 'LOSSLESS'] }] } };
   }
-  if (url.startsWith('https://one.example/user-token/resolve?') && url.includes('key=abc') && !url.includes('quality=')) {
+  if (url.startsWith('https://one.example/user-token/resolve?') && url.includes('key=abc')) {
+    assert(url.includes('quality=Max') && url.includes('exactQuality=false') && url.includes('hideExplicit=false') && url.includes('coverQuality=1024'), 'identity resolver should retain Eclipse quality parameters');
     return { data: { item: { id: 'resolved-1', type: 'track', isrc: 'GBUM71029604' } } };
   }
   if (url.startsWith('https://one.example/user-token/stream/resolved-1?') && url.includes('key=abc') && !url.includes('quality=')) {
@@ -91,7 +92,7 @@ const routes = url => {
     assert(!url.includes('quality='), 'Stream Bridge should leave quality selection to the add-on');
     return { data: { tracks: [{ id: 'track-2', title: requested.title, artist: requested.artist, duration: 213, format: 'mp3' }] } };
   }
-  if (url.startsWith('https://two.example/stream/track-2?') && !url.includes('quality=')) {
+  if (url.startsWith('https://two.example/stream/track-2')) {
     return { data: { url: 'https://cdn.example/audio.mp3', format: 'mp3', quality: '320kbps' } };
   }
   return null;
