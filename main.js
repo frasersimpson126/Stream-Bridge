@@ -836,26 +836,39 @@
     var container = text(stream.container).toLowerCase();
     if (codec !== "flac" || container !== "fmp4" || !isWebAudioUrl(stream.url)) return null;
     var timeout = effectiveTimeout(STREAM_TIMEOUT_MS, run && run.budget);
-    if (!timeout || !canSpend(1)) return null;
+    if (!timeout) { if (run) note(run, "download-dash-budget"); return null; }
+    if (!canSpend(1)) { if (run) note(run, "download-dash-rate-limit"); return null; }
     spend(1);
     try {
       var options = { timeout: timeout };
       var headers = copyStreamHeaders(stream.headers);
       if (Object.keys(headers).length) options.headers = headers;
       var response = myspoti.http.get(text(stream.url), options);
-      if (!response || !response.ok || typeof response.body !== "string") return null;
+      if (!response || !response.ok || typeof response.body !== "string") {
+        if (run) note(run, "download-dash-http-" + (Number(response && response.status) || 0));
+        return null;
+      }
       var mpd = response.body;
-      if (!mpd || mpd.length > 1024 * 1024) return null;
+      if (!mpd || mpd.length > 1024 * 1024) { if (run) note(run, "download-dash-empty-or-large"); return null; }
       if (!/<SegmentTemplate\b/i.test(mpd) || !/<SegmentTimeline\b/i.test(mpd) ||
-          mpd.indexOf("$Number$") < 0) return null;
+          mpd.indexOf("$Number$") < 0) { if (run) note(run, "download-dash-template-unsupported"); return null; }
       var template = mpd.match(/<SegmentTemplate\b[^>]*>/i);
-      if (!template) return null;
+      if (!template) { if (run) note(run, "download-dash-template-missing"); return null; }
       var init = template[0].match(/initialization=["']([^"']+)["']/i);
       var media = template[0].match(/media=["']([^"']+)["']/i);
-      if (!init || !media || !/^https:\/\//i.test(init[1]) || !/^https:\/\//i.test(media[1])) return null;
-      if (!myspoti.util || typeof myspoti.util.base64Encode !== "function") return null;
+      if (!init || !media || !/^https:\/\//i.test(init[1]) || !/^https:\/\//i.test(media[1])) {
+        if (run) note(run, "download-dash-segment-url-invalid");
+        return null;
+      }
+      if (!myspoti.util || typeof myspoti.util.base64Encode !== "function") {
+        if (run) note(run, "download-dash-base64-unavailable");
+        return null;
+      }
       return myspoti.util.base64Encode(mpd);
-    } catch (ignored) { return null; }
+    } catch (ignored) {
+      if (run) note(run, "download-dash-request-error");
+      return null;
+    }
   }
 
   function audioAnswer(requested, stream, fallbackFormat, run) {
@@ -917,25 +930,43 @@
     return answer;
   }
 
+  function resolvedMatchLabel(run) {
+    return run && run.downloadMatchMethod ? run.downloadMatchMethod : "matched";
+  }
+
   function downloadAnswer(track, stream, fallbackFormat, isrcMatched, run) {
-    if (!stream) return null;
+    if (!stream) { if (run) note(run, "download-stream-object-missing"); return null; }
     var provider = ((run && run.label) || "Eclipse Music").slice(0, 40);
     var manifestType = text(stream.manifest).toLowerCase();
     if (manifestType === "dash") {
+      var dashCodec = text(stream.codec || stream.format).toLowerCase();
+      var dashContainer = text(stream.container).toLowerCase();
+      if (dashCodec !== "flac" || dashContainer !== "fmp4") {
+        if (run) note(run, "download-dash-unsupported-" + (dashCodec || "no-codec") + "-" + (dashContainer || "no-container"));
+        return null;
+      }
+      if (!isWebAudioUrl(stream.url)) { if (run) note(run, "download-dash-url-invalid"); return null; }
       var encodedManifest = fetchDashFlacManifest(stream, false, run);
       if (!encodedManifest) return null;
       var dashFile = { format: "dash-flac", manifest: encodedManifest, provider: provider };
       var dashHeaders = copyStreamHeaders(stream.headers);
       if (Object.keys(dashHeaders).length) dashFile.headers = dashHeaders;
       if (isrcMatched) dashFile.isrcMatched = true;
+      if (run) note(run, "download-source-ready-" + (resolvedMatchLabel(run) || "matched") + "-dash-flac");
       return dashFile;
     }
-    if (!isWebAudioUrl(stream.url) || /\.(m3u8|mpd)(?:[?#]|$)/i.test(text(stream.url))) return null;
-    if (manifestType && manifestType !== "none") return null;
+    if (!text(stream.url)) { if (run) note(run, "download-url-missing"); return null; }
+    if (!isWebAudioUrl(stream.url)) { if (run) note(run, "download-url-not-http"); return null; }
+    if (/\.(m3u8|mpd)(?:[?#]|$)/i.test(text(stream.url))) { if (run) note(run, "download-url-is-manifest"); return null; }
+    if (manifestType && manifestType !== "none") { if (run) note(run, "download-manifest-type-" + manifestType.replace(/[^a-z0-9_-]/g, "").slice(0, 24)); return null; }
 
-    var format = text(stream.format || fallbackFormat).toLowerCase();
+    var rawFormat = text(stream.format || fallbackFormat).toLowerCase();
+    var format = rawFormat;
     if (format === "mp4" || format === "aac" || format === "alac") format = "m4a";
-    if (format !== "flac" && format !== "m4a" && format !== "mp3") return null;
+    if (format !== "flac" && format !== "m4a" && format !== "mp3") {
+      if (run) note(run, "download-unsupported-format-" + (rawFormat || "missing"));
+      return null;
+    }
     var file = { url: text(stream.url), format: format, provider: provider };
     var headers = copyStreamHeaders(stream.headers);
     if (Object.keys(headers).length) file.headers = headers;
@@ -946,6 +977,7 @@
     var sizeHint = Number(stream.sizeHint || stream.size);
     if (isFinite(sizeHint) && sizeHint > 0) file.sizeHint = Math.round(sizeHint);
     if (isrcMatched) file.isrcMatched = true;
+    if (run) note(run, "download-source-ready-" + (resolvedMatchLabel(run) || "matched") + "-" + format);
     return file;
   }
 
@@ -1065,12 +1097,15 @@
     var resolved = null;
     if (!run.abort && normaliseIsrc(track.isrc) && hasResource(manifest.resources, "isrc")) {
       resolved = resolveByIsrc(run, track, manifest);
+      if (resolved) run.downloadMatchMethod = "isrc";
     }
     if (!resolved && !run.abort && hasResource(manifest.resources, "resolve")) {
       resolved = resolveByIdentity(run, track, manifest);
+      if (resolved) run.downloadMatchMethod = "identity";
     }
     if (!resolved && !run.abort && hasResource(manifest.resources, "search")) {
       resolved = resolveBySearch(run, track);
+      if (resolved) run.downloadMatchMethod = "search";
     }
     return resolved;
   }
@@ -1138,8 +1173,9 @@
     var matchedByIsrc = !!(normaliseIsrc(track.isrc) &&
       normaliseIsrc(resolved.isrc) === normaliseIsrc(track.isrc));
     var stream = streamForResolved(run, resolved, null);
+    if (!stream) note(run, "download-stream-endpoint-empty");
     var file = downloadAnswer(track, stream, resolved.format, matchedByIsrc, run);
-    if (!file && stream) note(run, "stream-unusable");
+    if (!file && stream) note(run, "download-source-rejected");
     return file ? [file] : null;
   }
 
@@ -1242,6 +1278,7 @@
         logFailure(ctx, "no add-on could provide a download");
         return null;
       }
+      logFailure(ctx, "download source handed to host");
       return orderDownloadFiles(files, text(track.quality).toLowerCase());
     } catch (error) {
       try { myspoti.log("Stream Bridge: configured add-ons could not provide a download."); } catch (ignored) {}
