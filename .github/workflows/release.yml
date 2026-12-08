@@ -1,8 +1,13 @@
 name: Release Stream-Bridge
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
+    paths:
+      - manifest.json
+      - main.js
+      - icon.png
+      - .github/workflows/release.yml
   workflow_dispatch:
 
 permissions:
@@ -12,10 +17,20 @@ jobs:
   package:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out release source
+      - name: Check out source
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name || github.ref }}
+          fetch-depth: 0
+
+      - name: Read version from manifest
+        id: version
+        run: |
+          VERSION=$(jq -r '.version' manifest.json)
+          if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then
+            echo "Could not read version from manifest.json"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Create extension ZIP
         run: zip -j extention.zip main.js manifest.json icon.png
@@ -27,8 +42,15 @@ jobs:
           path: extention.zip
           if-no-files-found: error
 
-      - name: Attach ZIP to GitHub release
-        if: github.event_name == 'release'
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" extention.zip --clobber
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists; skipping."
+            exit 0
+          fi
+          gh release create "$VERSION" extention.zip \
+            --title "Stream-Bridge $VERSION" \
+            --generate-notes
