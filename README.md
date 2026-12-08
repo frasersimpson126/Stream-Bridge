@@ -15,10 +15,16 @@ Orpheon audio-source and download-source extension that bridges up to five Eclip
 
 1. Install the extension and open its settings page.
 2. Paste each add-on's full HTTPS `manifest.json` URL into Add-on 1–5 and leave Enable on.
-3. Press **Test add-on N**. It checks the manifest and a sample search; a real playback is the definitive test.
+3. Optionally paste an Eclipse session JWT in **Eclipse session token**. Find it in browser DevTools → Network → filter `addon-access` → open the token request → Request Headers → copy the value after `Bearer `. Do not share the token or HAR files. The session JWT expires after about 30 days; replace it monthly.
+4. Press **Test add-on N**. It checks the manifest and, when supported, the authenticated `/resolve` endpoint. A real playback is the definitive test.
+5. Add-on ID is read from the manifest; use the per-add-on override only if necessary.
 4. Put your preferred add-on in Add-on 1, the next in Add-on 2, and so on.
 
-Changing a URL or switch clears its cached data.
+Changing an add-on URL, ID or switch clears its cached data. Eclipse access tokens are short-lived and cached separately for each add-on. The session JWT is kept only in the secret setting; it is never copied into extension storage or logs.
+
+If an add-on does not require Eclipse authentication, Stream Bridge first tries it without auth. After an HTTP 401/403 it requests a short-lived add-on-specific token and retries. Signed CDN audio URLs are fetched without Eclipse auth headers.
+
+**Unverified compatibility notes:** add-on IDs are assumed to match the manifest `id`; `X-Client-Platform: web` is the default; provider plan/region restrictions can still return 403.
 
 ## Matching
 
