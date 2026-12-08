@@ -283,14 +283,16 @@
     return { ok: true, status: status || 200, error: null, data: payload, headers: response.headers || {}, ms: ms || 0 };
   }
 
-  function requestJson(url, timeoutMs, budget) {
+  function requestJson(url, timeoutMs, budget, extraHeaders) {
     var timeout = effectiveTimeout(timeoutMs, budget);
     if (!timeout) return failResult("budget");
     if (!canSpend(1)) return failResult("rate-limit-local");
     spend(1);
+    var headers = requestHeaders();
+    if (extraHeaders) Object.keys(extraHeaders).forEach(function (key) { headers[key] = extraHeaders[key]; });
     var started = Date.now();
     try {
-      var response = myspoti.http.get(url, { timeout: timeout, headers: requestHeaders() });
+      var response = myspoti.http.get(url, { timeout: timeout, headers: headers });
       var result = jsonResultFromResponse(response, Date.now() - started);
       result.timeout = timeout;
       return result;
@@ -351,6 +353,129 @@
       out = out.concat(httpBatchJson(urls.slice(start, start + 4), timeoutMs, budget));
     }
     return out;
+  }
+
+
+  // Eclipse session JWTs are read only from the secret setting. Only short-lived
+  // add-on access tokens are cached, separately for each add-on ID.
+  var ACCESS_TOKEN_SKEW_MS = 30000;
+  var ACCESS_TOKEN_STORAGE_PREFIX = "streamBridge.eclipseAccess.";
+  var AUTH_WARNING_STORAGE_KEY = "streamBridge.eclipseSessionWarning";
+  var authRequiredByAddon = {};
+  var accessTokenCache = {};
+
+  function eclipseSession() {
+    var value = text(setting("eclipse_session")).trim().replace(/^["']|["']$/g, "");
+    value = value.replace(/^Bearer\\s+/i, "").trim().replace(/^["']|["']$/g, "");
+    if (!value || value.split(".").length !== 3) return { error: "missing-or-malformed" };
+    try {
+      var payloadText = myspoti.util.base64Decode(value.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"));
+      var payload = JSON.parse(payloadText);
+      var exp = Number(payload && payload.exp);
+      if (!isFinite(exp) || exp <= 0) return { error: "missing-exp" };
+      var expiresAt = exp * 1000;
+      if (expiresAt <= Date.now()) return { error: "expired" };
+      return { token: value, expiresAt: expiresAt };
+    } catch (ignored) { return { error: "malformed" }; }
+  }
+  function storageGet(key) { try { return myspoti.storage && myspoti.storage.get ? myspoti.storage.get(key) : null; } catch (ignored) { return null; } }
+  function storageSet(key, value) { try { if (myspoti.storage && myspoti.storage.set) myspoti.storage.set(key, value); } catch (ignored) {} }
+  function clearAccessToken(addonId) {
+    delete accessTokenCache[addonId];
+    try { if (myspoti.storage && myspoti.storage.remove) myspoti.storage.remove(ACCESS_TOKEN_STORAGE_PREFIX + addonId); } catch (ignored) {}
+  }
+  function sessionErrorMessage(session) {
+    if (session && session.error === "expired") return "Eclipse session expired; paste a fresh session token.";
+    if (!text(setting("eclipse_session"))) return "Eclipse session token is not configured.";
+    return "Eclipse session token is malformed or has no valid expiry.";
+  }
+  function warnSessionExpiry(session) {
+    if (!session || !session.expiresAt || session.expiresAt - Date.now() > 259200000) return;
+    var last = Number(storageGet(AUTH_WARNING_STORAGE_KEY)) || 0;
+    if (Date.now() - last < 86400000) return;
+    storageSet(AUTH_WARNING_STORAGE_KEY, Date.now());
+    notify("Eclipse session expires within 3 days. Paste a renewed session token soon.");
+  }
+  function validCachedAccessToken(addonId) {
+    var cached = accessTokenCache[addonId] || storageGet(ACCESS_TOKEN_STORAGE_PREFIX + addonId);
+    if (!cached || !cached.token || Number(cached.expiresAt) <= Date.now() + ACCESS_TOKEN_SKEW_MS) {
+      clearAccessToken(addonId); return null;
+    }
+    accessTokenCache[addonId] = cached; return cached;
+  }
+  function mintAccessToken(addonId, forceRefresh) {
+    if (!addonId) return { ok: false, error: "Add-on ID is missing.", status: 0 };
+    if (!forceRefresh) {
+      var cached = validCachedAccessToken(addonId);
+      if (cached) return { ok: true, token: cached.token, expiresAt: cached.expiresAt };
+    }
+    var session = eclipseSession();
+    if (!session.token) return { ok: false, error: sessionErrorMessage(session), status: 0 };
+    warnSessionExpiry(session);
+    if (!canSpend(1)) return { ok: false, error: "Local request limit reached.", status: 0 };
+    spend(1);
+    var response;
+    try {
+      response = myspoti.http.request({
+        url: "https://api.eclipsemusic.app/api/addon-access/token?addon=" + encodeURIComponent(addonId),
+        method: "POST", timeout: TEST_TIMEOUT_MS,
+        headers: { "Accept": "application/json", "Authorization": "Bearer " + session.token }
+      });
+    } catch (ignored) { return { ok: false, error: "Eclipse token endpoint network request failed.", status: 0 }; }
+    var status = Number(response && response.status) || 0;
+    if (!response || !response.ok) {
+      if (status === 401) return { ok: false, error: "Eclipse session invalid or expired.", status: status };
+      if (status === 403) return { ok: false, error: "Eclipse refused an add-on token for " + addonId + ".", status: status };
+      return { ok: false, error: status ? "Eclipse token endpoint HTTP " + status + "." : "Eclipse token endpoint network request failed.", status: status };
+    }
+    var data = null;
+    try { data = response.json(); } catch (ignoredParse) {}
+    var token = text(data && data.token);
+    var expiresAt = Number(data && data.expiresAt) * 1000;
+    if (!expiresAt && Number(data && data.expiresIn) > 0) expiresAt = Date.now() + Number(data && data.expiresIn) * 1000;
+    if (!token || !isFinite(expiresAt) || expiresAt <= Date.now() + ACCESS_TOKEN_SKEW_MS)
+      return { ok: false, error: "Eclipse token endpoint returned an invalid access token.", status: status };
+    var entry = { token: token, expiresAt: expiresAt };
+    accessTokenCache[addonId] = entry;
+    storageSet(ACCESS_TOKEN_STORAGE_PREFIX + addonId, entry);
+    return { ok: true, token: token, expiresAt: expiresAt };
+  }
+  function requestAddonJson(run, url, timeoutMs, budget) {
+    var addonId = run && run.addonId;
+    if (!addonId) return failResult("missing-addon-id");
+    var cached = validCachedAccessToken(addonId);
+    var useAuth = !!authRequiredByAddon[addonId] || !!cached;
+    if (!useAuth) {
+      var first = requestJson(url, timeoutMs, budget);
+      if (first.status !== 401 && first.status !== 403) return first;
+      authRequiredByAddon[addonId] = true;
+    }
+    var access = mintAccessToken(addonId, false);
+    if (!access.ok) return failResult("auth-" + access.error, access.status);
+    var headers = { "X-Eclipse-Access": access.token, "X-Client-Platform": text(setting("eclipse_client_platform")) || "web" };
+    var retried = requestJson(url, timeoutMs, budget, headers);
+    if (retried.status !== 401 && retried.status !== 403) return retried;
+    clearAccessToken(addonId);
+    var refreshed = mintAccessToken(addonId, true);
+    if (!refreshed.ok) return failResult("auth-" + refreshed.error, refreshed.status);
+    headers["X-Eclipse-Access"] = refreshed.token;
+    return requestJson(url, timeoutMs, budget, headers);
+  }
+  function requestAddonJsonRetry(run, url, timeoutMs, budget, attempts) {
+    var result = null, max = attempts || 2;
+    for (var i = 0; i < max; i += 1) {
+      result = requestAddonJson(run, url, timeoutMs, budget);
+      if (result.ok) return result;
+      var status = Number(result.status) || 0;
+      var transientStatus = [408, 425, 500, 502, 503, 504].indexOf(status) !== -1;
+      var fastNetworkError = status === 0 && result.error === "request-error" && result.timeout && result.ms < result.timeout * 0.5;
+      if (!transientStatus && !fastNetworkError) break;
+    }
+    return result;
+  }
+  function addonAuthError(result) {
+    var error = text(result && result.error);
+    return error.indexOf("auth-") === 0 ? error.slice(5) : "";
   }
 
   // ---------------------------------------------------------------------------
@@ -769,10 +894,12 @@
       var addon = addons[ai];
       var info = inspectManifest(addon.base, budget, { attempts: 1 });
       if (!info.manifest || !hasResource(info.manifest.resources, "search")) continue;
-      var urls = pending.map(function (track) {
-        return addonEndpoint(addon.base, "/search", { q: track.artist + " " + track.title, limit: 10, type: "track" });
+      var prefetchRun = { addon: addon, base: addon.base, addonId: text(setting("addon_" + addon.index + "_id")) || text(info.manifest.id) };
+      var responses = pending.map(function (track) {
+        return requestAddonJson(prefetchRun,
+          addonEndpoint(addon.base, "/search", { q: track.artist + " " + track.title, limit: 10, type: "track" }),
+          PREFETCH_TIMEOUT_MS, budget);
       });
-      var responses = httpBatchJsonChunked(urls, PREFETCH_TIMEOUT_MS, budget);
       var matched = [];
       var remain = [];
       for (var j = 0; j < pending.length; j += 1) {
@@ -789,9 +916,11 @@
       pending = remain;
 
       var needStream = matched.filter(function (entry) { return !text(entry.candidate.streamURL); });
-      var streamResponses = httpBatchJsonChunked(needStream.map(function (entry) {
-        return addonEndpoint(addon.base, "/stream/" + encodePathSegment(entry.id));
-      }), PREFETCH_TIMEOUT_MS, budget);
+      var streamResponses = needStream.map(function (entry) {
+        return requestAddonJson(prefetchRun,
+          addonEndpoint(addon.base, "/stream/" + encodePathSegment(entry.id)),
+          PREFETCH_TIMEOUT_MS, budget);
+      });
       needStream.forEach(function (entry, k) {
         if (streamResponses[k] && streamResponses[k].ok) {
           entry.stream = streamResponses[k].data;
@@ -1012,7 +1141,7 @@
   function resolveByIsrc(run, requested, manifest) {
     var isrc = normaliseIsrc(requested.isrc);
     if (!isrc || !hasResource(manifest.resources, "isrc")) return null;
-    var result = requestJson(addonEndpoint(run.base, "/resolve-isrc", { isrc: isrc }), ISRC_TIMEOUT_MS, run.budget);
+    var result = requestAddonJson(run, addonEndpoint(run.base, "/resolve-isrc", { isrc: isrc }), ISRC_TIMEOUT_MS, run.budget);
     if (!result.ok) { noteResult(run, "isrc", result); return null; }
     var id = text(result.data.trackId || result.data.id);
     if (!id) { note(run, "isrc-miss"); return null; }
@@ -1031,7 +1160,7 @@
       hideExplicit: false,
       coverQuality: 1024
     });
-    var result = requestJson(url, IDENTITY_TIMEOUT_MS, run.budget);
+    var result = requestAddonJson(run, url, IDENTITY_TIMEOUT_MS, run.budget);
     if (!result.ok) { noteResult(run, "identity", result); return null; }
     var item = result.data.item;
     if (!item || !text(item.id)) { note(run, "identity-miss"); return null; }
@@ -1058,7 +1187,7 @@
   function resolveBySearch(run, requested) {
     var query = (artistName(requested) + " " + text(requested.title)).trim();
     if (!query) return null;
-    var first = requestJsonRetry(addonEndpoint(run.base, "/search", { q: query, limit: 10, type: "track" }),
+    var first = requestAddonJsonRetry(run, addonEndpoint(run.base, "/search", { q: query, limit: 10, type: "track" }),
       SEARCH_TIMEOUT_MS, run.budget, 2);
     if (!first.ok) { noteResult(run, "search", first); return null; }
     var items = trackArrays(first.data);
@@ -1072,7 +1201,7 @@
     for (var i = 0; i < expanded.length && i < 3; i += 1) {
       if (normalize(expanded[i]) === normalize(query)) continue;
       if (run.budget.left() < 2000) break;
-      var extra = requestJson(addonEndpoint(run.base, "/search", { q: expanded[i], limit: 10, type: "track" }),
+      var extra = requestAddonJson(run, addonEndpoint(run.base, "/search", { q: expanded[i], limit: 10, type: "track" }),
         EXPANDED_SEARCH_TIMEOUT_MS, run.budget);
       if (Number(extra.status) === 429 || extra.error === "budget" || extra.error === "rate-limit-local") {
         noteResult(run, "search-expanded", extra);
@@ -1112,7 +1241,7 @@
 
   function fetchStream(run, trackId) {
     var url = addonEndpoint(run.base, "/stream/" + encodePathSegment(trackId));
-    var result = requestJsonRetry(url, STREAM_TIMEOUT_MS, run.budget, 2);
+    var result = requestAddonJsonRetry(run, url, STREAM_TIMEOUT_MS, run.budget, 2);
     if (!result.ok) { noteResult(run, "stream", result); return null; }
     return result.data;
   }
@@ -1140,6 +1269,7 @@
       return null;
     }
     run.label = text(info.manifest.name).slice(0, 40) || "Eclipse Music";
+    run.addonId = text(setting("addon_" + run.addon.index + "_id")) || text(info.manifest.id);
     return info.manifest;
   }
 
@@ -1193,12 +1323,19 @@
       return;
     }
     var name = text(manifest.name) || ("Add-on " + index);
+    var addonId = text(setting("addon_" + index + "_id")) || text(manifest.id);
+    var testRun = { addonId: addonId, base: base, addon: { index: index } };
+    if (text(setting("eclipse_session"))) {
+      var tokenCheck = mintAccessToken(addonId, false);
+      if (!tokenCheck.ok) { notify(name + ": manifest OK, but token step failed: " + tokenCheck.error); return; }
+      authRequiredByAddon[addonId] = true;
+    }
 
     // If the add-on advertises /resolve, test that route directly. Do not hide
     // a resolver failure behind a second /search failure: playback tries
     // /resolve first as well, so its status is the useful diagnostic.
     if (hasResource(manifest.resources, "resolve")) {
-      var resolved = requestJsonRetry(addonEndpoint(base, "/resolve", {
+      var resolved = requestAddonJsonRetry(testRun, addonEndpoint(base, "/resolve", {
         isrc: "QM24S2003584",
         title: "I'm God",
         artist: "Clams Casino",
@@ -1207,14 +1344,14 @@
         exactQuality: false,
         hideExplicit: false,
         coverQuality: 1024
-      }), TEST_TIMEOUT_MS, null, 3);
+      }), TEST_TIMEOUT_MS, null, 1);
       if (resolved && resolved.ok) {
         var item = resolved.data && resolved.data.item;
         notify(name + ": resolve endpoint responded" +
           (item && text(item.id) ? " (track matched)." : " (no match for test track)."));
         return;
       }
-      notify(name + ": manifest OK, but " + connectionFailure("resolve", resolved) +
+      notify(name + ": manifest OK, but " + (addonAuthError(resolved) || connectionFailure("resolve", resolved)) +
         " (resolve endpoint)." +
         (hasResource(manifest.resources, "search") ? " Search is not being used as a substitute." : ""));
       return;
@@ -1224,11 +1361,11 @@
       notify(name + ": manifest is valid; no search or resolve resource to test.");
       return;
     }
-    var result = requestJsonRetry(addonEndpoint(base, "/search", {
+    var result = requestAddonJsonRetry(testRun, addonEndpoint(base, "/search", {
       q: TEST_QUERY, limit: 5, type: "track"
     }), TEST_TIMEOUT_MS, null, 3);
     if (!result || !result.ok) {
-      notify(name + ": manifest OK, but " + connectionFailure("search", result) + " (search endpoint).");
+      notify(name + ": manifest OK, but " + (addonAuthError(result) || connectionFailure("search", result)) + " (search endpoint).");
       return;
     }
     notify(name + ": connection test passed (" + trackArrays(result.data).length + " tracks returned).");
@@ -1356,9 +1493,23 @@
         return;
       }
       // A changed URL or switch: forget what was cached for the old value.
-      if (/^addon_\d+_(?:url|enabled)$/.test(key)) {
+      if (/^addon_\d+_(?:url|enabled|id)$/.test(key)) {
         manifestCache = {};
         preparedQueueMatches = {};
+        authRequiredByAddon = {};
+      }
+      if (key === "eclipse_session" || key === "eclipse_client_platform") {
+        accessTokenCache = {};
+        authRequiredByAddon = {};
+      }
+      if (key === "eclipse_session_test") {
+        var addons = configuredAddons();
+        if (!addons.length) { notify("Add an enabled add-on before checking the Eclipse session."); return; }
+        var info = inspectManifest(addons[0].base, null, { fresh: true, timeout: TEST_TIMEOUT_MS, attempts: 1 });
+        if (!info.manifest) { notify("Eclipse session check: " + connectionFailure("manifest", info) + "."); return; }
+        var id = text(setting("addon_" + addons[0].index + "_id")) || text(info.manifest.id);
+        var checked = mintAccessToken(id, true);
+        notify(checked.ok ? "Eclipse session valid; access token obtained for " + id + "." : "Eclipse session check failed: " + checked.error);
       }
     });
   } catch (ignored) {
