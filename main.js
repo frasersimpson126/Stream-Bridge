@@ -1518,7 +1518,7 @@
         accessTokenCache = {};
         authRequiredByAddon = {};
       }
-remove unreachable branch    });
+    });
   } catch (ignored) {
     try { myspoti.log("Stream Bridge: settings events are not available in this app."); } catch (ignoredLog) {}
   }
