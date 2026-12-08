@@ -99,7 +99,7 @@ const routes = url => {
 
 const runtime = makeRuntime(settings, routes);
 const resolved = runtime.provided['audio-source'](requested);
-assert(resolved && resolved.url === 'https://cdn.example/audio.flac', 'should resolve through a tokenised /resolve-only addon');
+assert(resolved && resolved.url === 'https://cdn.example/audio.flac', 'should resolve through a tokenised /resolve-only addon; logs=' + JSON.stringify(runtime.logs));
 assert(resolved.headers && resolved.headers.Referer, 'should pass stream headers through');
 assert(resolved.codec === 'flac' && resolved.mimeType === 'audio/flac', 'should preserve audio metadata');
 assert(resolved.expiresInMs > 0, 'should convert expiresAt to expiresInMs');
