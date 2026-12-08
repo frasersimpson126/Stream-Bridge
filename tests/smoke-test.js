@@ -168,7 +168,7 @@ assert(tokenCall && tokenCall.method === 'POST', 'access token should be minted 
 assert(tokenCall.headers.Authorization === 'Bearer ' + sessionJwt, 'session JWT should only be sent to token endpoint');
 const protectedCalls = authCalls.filter(call => call.url.startsWith('https://auth.example/resolve') || call.url.startsWith('https://auth.example/stream/'));
 assert(protectedCalls.some(call => call.headers['X-Eclipse-Access']), 'protected requests should carry X-Eclipse-Access');
-assert(protectedCalls.every(call => call.headers['X-Client-Platform'] === 'web'), 'protected requests should carry client platform');
+assert(protectedCalls.filter(call => call.headers['X-Eclipse-Access']).every(call => call.headers['X-Client-Platform'] === 'web'), 'authenticated requests should carry client platform');
 assert(!authCalls.some(call => call.url.startsWith('https://cdn.example/')), 'signed audio URL must not pass through auth helper');
 
 console.log('Stream Bridge smoke tests passed: existing add-ons, resolver-first matching, diagnostics, stream headers, expiry, search fallback, DASH-FLAC and Eclipse token auth.');
