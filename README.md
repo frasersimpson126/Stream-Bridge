@@ -1,6 +1,7 @@
 # Stream Bridge
 
 Orpheon audio-source and download-source extension that bridges up to five Eclipse Music add-ons into Orpheon's playback and offline-download source orders.
+[![Downloads](https://img.shields.io/github/downloads/frasersimpson126/Stream-Bridge/total?label=downloads)](https://github.com/frasersimpson126/Stream-Bridge/releases)
 
 ## Features
 
