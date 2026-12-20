@@ -37,6 +37,7 @@
   var PREFETCH_BUDGET_MS = 4000;
   var EXTRA_CANDIDATE_MIN_LEFT_MS = 6000;
   var EXTRA_PROVIDER_BUDGET_MS = 6000;
+  var MIN_PROVIDER_SHARE_MS = 2000;
   var MAX_DOWNLOAD_CANDIDATES = 3;
 
   // The host allows 120 HTTP requests a minute. Stay under it ourselves so that
@@ -114,21 +115,30 @@
   // Add-on URLs
   // ---------------------------------------------------------------------------
 
-  var addonQueryByBase = {};
-
-  function addonBase(index) {
+  // Parses a configured URL into its base and its token query. The query stays
+  // on the add-on object (never in a global map), so two settings slots that
+  // point at the same base with different tokens cannot overwrite each other.
+  function addonConfig(index) {
     var raw = text(setting("addon_" + index + "_url"));
     if (!raw || /\s/.test(raw)) return null;
     var match = raw.match(/^https:\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(?:#.*)?$/i);
     if (!match || match[1].indexOf("@") !== -1) return null;
     var path = match[2] || "";
     path = path.replace(/\/manifest\.json$/i, "").replace(/\/manifest$/i, "").replace(/\/+$/, "");
-    var base = "https://" + match[1] + path;
-    addonQueryByBase[base] = (match[3] || "").replace(/^\?/, "");
-    return base;
+    return {
+      index: index,
+      base: "https://" + match[1] + path,
+      query: (match[3] || "").replace(/^\?/, "")
+    };
   }
 
-  function addonEndpoint(base, path, params) {
+  function addonKey(addon) {
+    var base = addon && addon.base || "";
+    var query = addon && addon.query || "";
+    return query ? base + "?" + query : base;
+  }
+
+  function addonEndpoint(addon, path, params) {
     var endpointParams = {};
     if (params && typeof params === "object") {
       for (var key in params) {
@@ -136,9 +146,9 @@
       }
     }
     var query = Object.keys(endpointParams).length ? myspoti.query(endpointParams) : "";
-    var tokenQuery = addonQueryByBase[base] || "";
+    var tokenQuery = addon && addon.query || "";
     if (tokenQuery) query = query ? query + "&" + tokenQuery : tokenQuery;
-    return base + path + (query ? "?" + query : "");
+    return (addon && addon.base || "") + path + (query ? "?" + query : "");
   }
 
   function addonEnabled(index) {
@@ -148,8 +158,8 @@
   function configuredAddons() {
     var list = [];
     for (var i = 1; i <= ADDON_COUNT; i += 1) {
-      var base = addonBase(i);
-      if (base && addonEnabled(i)) list.push({ index: i, base: base });
+      var addon = addonConfig(i);
+      if (addon && addonEnabled(i)) list.push(addon);
     }
     return list;
   }
@@ -184,11 +194,17 @@
     return newBudget(Math.max(0, Math.min(ms, parent.left())));
   }
 
-  // Earlier (preferred) add-ons get the larger share; the last one gets the rest.
+  // Earlier (preferred) add-ons get the larger share, but every remaining
+  // provider keeps a floor of MIN_PROVIDER_SHARE_MS so later ones are still
+  // tried when earlier providers hang; the last one gets the rest.
   function providerShare(budget, remainingProviders) {
-    var left = budget.left();
+    var left = Math.max(0, budget.left());
+    if (left <= 0) return 0;
     if (remainingProviders <= 1) return left;
-    return Math.max(3000, Math.round(left * 0.6));
+    var reserve = (remainingProviders - 1) * MIN_PROVIDER_SHARE_MS;
+    var available = Math.max(0, left - reserve);
+    var share = Math.max(MIN_PROVIDER_SHARE_MS, Math.round(left * 0.6));
+    return Math.min(left, Math.max(MIN_PROVIDER_SHARE_MS, Math.min(share, available)));
   }
 
   function newContext(ms) {
@@ -196,7 +212,7 @@
   }
 
   function newRun(addon, ctx, budget) {
-    return { addon: addon, base: addon.base, ctx: ctx, budget: budget, label: "Eclipse Music", abort: false };
+    return { addon: addon, ctx: ctx, budget: budget, label: "Eclipse Music", abort: false };
   }
 
   var requestTimes = [];
@@ -384,29 +400,29 @@
 
   // Budget and local rate-limit failures say nothing about the add-on, so they
   // are never cached.
-  function cacheManifestInfo(base, result, info) {
+  function cacheManifestInfo(addon, result, info) {
     if (result && (result.error === "budget" || result.error === "rate-limit-local" || result.error === "unsupported")) return;
-    manifestCache[base] = { t: Date.now(), info: info };
+    manifestCache[addonKey(addon)] = { t: Date.now(), info: info };
   }
 
-  function cachedManifestInfo(base) {
-    var entry = manifestCache[base];
+  function cachedManifestInfo(addon) {
+    var entry = manifestCache[addonKey(addon)];
     if (!entry) return null;
     var ttl = entry.info.manifest ? MANIFEST_TTL_MS : MANIFEST_NEGATIVE_TTL_MS;
     return Date.now() - entry.t < ttl ? entry.info : null;
   }
 
   // options: { fresh, timeout, attempts }
-  function inspectManifest(base, budget, options) {
+  function inspectManifest(addon, budget, options) {
     options = options || {};
     if (!options.fresh) {
-      var cached = cachedManifestInfo(base);
+      var cached = cachedManifestInfo(addon);
       if (cached) return cached;
     }
-    var result = requestJsonRetry(addonEndpoint(base, "/manifest.json"),
+    var result = requestJsonRetry(addonEndpoint(addon, "/manifest.json"),
       options.timeout || MANIFEST_TIMEOUT_MS, budget, options.attempts || 2);
     var info = manifestInfoFromResult(result);
-    cacheManifestInfo(base, result, info);
+    cacheManifestInfo(addon, result, info);
     return info;
   }
 
@@ -419,6 +435,9 @@
     if (error === "missing-lookup-resource") return "manifest needs search, resolve or isrc resource";
     if (error === "http-error") return label + " HTTP " + (status || "error");
     if (error === "no-response") return label + " returned no response";
+    if (error === "budget") return label + " test ran out of time";
+    if (error === "rate-limit-local") return label + " request limit reached; try again in a minute";
+    if (error === "unsupported") return label + " is not supported by this app";
     return label + " request failed (network/timeout)";
   }
 
@@ -439,10 +458,28 @@
     return names.join(", ");
   }
 
+  // Folds compatibility forms and strips Latin diacritics when the engine's
+  // String.prototype.normalize exists (Rhino 1.8.1 does); kana voicing marks
+  // and other scripts' combining marks are left alone.
+  function foldText(value) {
+    var s = String(value);
+    try {
+      if (typeof s.normalize === "function") {
+        s = s.normalize("NFKC");
+        s = s.normalize("NFD").replace(/[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]/g, "");
+      }
+    } catch (ignored) {}
+    return s;
+  }
+
+  // Letters and digits outside ASCII are kept so non-Latin titles (Japanese,
+  // Korean, Chinese, Cyrillic, Greek, Arabic...) do not collapse to "".
+  var NON_WORD_CHARS = /[^a-z0-9\u00c0-\u024f\u0370-\u03ff\u0400-\u052f\u0590-\u05ff\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\u0900-\u097f\u0e00-\u0e7f\u1100-\u11ff\u1e00-\u1eff\u1f00-\u1fff\u2e80-\u2fdf\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]+/g;
+
   function normalize(value) {
-    return text(value).toLowerCase()
+    return foldText(text(value)).toLowerCase()
       .replace(/&/g, " and ")
-      .replace(/[^a-z0-9]+/g, " ")
+      .replace(NON_WORD_CHARS, " ")
       .replace(/\s+/g, " ")
       .trim();
   }
@@ -693,7 +730,8 @@
   }
 
   function expandedSearchQueries(track) {
-    var artist = cleanArtistForMatch(track && (track.artist || (track.artists && track.artists[0])));
+    var artists = requestedArtists(track);
+    var artist = cleanArtistForMatch(artists.length ? artists[0] : "");
     var title = cleanTitleForMatch(track && track.title);
     var queries = [];
     if (artist && title) queries.push(artist + " " + title);
@@ -745,7 +783,8 @@
   // Looks up the next one or two songs on the preferred add-ons and warms their
   // stream endpoints. Best effort: it stays small and quiet so it can never use
   // up the request budget that real playback needs.
-  function prepareUpcomingQueue(nextItems) {    if (!featureAvailable("http.all")) return;
+  function prepareUpcomingQueue(nextItems) {
+    if (!featureAvailable("http.all")) return;
     var raw = Array.isArray(nextItems) ? nextItems : [];
     var tracks = [];
     var seen = {};
@@ -767,10 +806,10 @@
     var addons = configuredAddons();
     for (var ai = 0; ai < addons.length && pending.length && budget.left() >= 2000; ai += 1) {
       var addon = addons[ai];
-      var info = inspectManifest(addon.base, budget, { attempts: 1 });
+      var info = inspectManifest(addon, budget, { attempts: 1 });
       if (!info.manifest || !hasResource(info.manifest.resources, "search")) continue;
       var urls = pending.map(function (track) {
-        return addonEndpoint(addon.base, "/search", { q: track.artist + " " + track.title, limit: 10, type: "track" });
+        return addonEndpoint(addon, "/search", { q: track.artist + " " + track.title, limit: 10, type: "track" });
       });
       var responses = httpBatchJsonChunked(urls, PREFETCH_TIMEOUT_MS, budget);
       var matched = [];
@@ -790,7 +829,7 @@
 
       var needStream = matched.filter(function (entry) { return !text(entry.candidate.streamURL); });
       var streamResponses = httpBatchJsonChunked(needStream.map(function (entry) {
-        return addonEndpoint(addon.base, "/stream/" + encodePathSegment(entry.id));
+        return addonEndpoint(addon, "/stream/" + encodePathSegment(entry.id));
       }), PREFETCH_TIMEOUT_MS, budget);
       needStream.forEach(function (entry, k) {
         if (streamResponses[k] && streamResponses[k].ok) {
@@ -1012,7 +1051,7 @@
   function resolveByIsrc(run, requested, manifest) {
     var isrc = normaliseIsrc(requested.isrc);
     if (!isrc || !hasResource(manifest.resources, "isrc")) return null;
-    var result = requestJson(addonEndpoint(run.base, "/resolve-isrc", { isrc: isrc }), ISRC_TIMEOUT_MS, run.budget);
+    var result = requestJson(addonEndpoint(run.addon, "/resolve-isrc", { isrc: isrc }), ISRC_TIMEOUT_MS, run.budget);
     if (!result.ok) { noteResult(run, "isrc", result); return null; }
     var id = text(result.data.trackId || result.data.id);
     if (!id) { note(run, "isrc-miss"); return null; }
@@ -1021,7 +1060,7 @@
 
   function resolveByIdentity(run, requested, manifest) {
     if (!hasResource(manifest.resources, "resolve")) return null;
-    var url = addonEndpoint(run.base, "/resolve", {
+    var url = addonEndpoint(run.addon, "/resolve", {
       isrc: normaliseIsrc(requested.isrc) || undefined,
       title: text(requested.title),
       artist: artistName(requested),
@@ -1058,7 +1097,7 @@
   function resolveBySearch(run, requested) {
     var query = (artistName(requested) + " " + text(requested.title)).trim();
     if (!query) return null;
-    var first = requestJsonRetry(addonEndpoint(run.base, "/search", { q: query, limit: 10, type: "track" }),
+    var first = requestJsonRetry(addonEndpoint(run.addon, "/search", { q: query, limit: 10, type: "track" }),
       SEARCH_TIMEOUT_MS, run.budget, 2);
     if (!first.ok) { noteResult(run, "search", first); return null; }
     var items = trackArrays(first.data);
@@ -1072,7 +1111,7 @@
     for (var i = 0; i < expanded.length && i < 3; i += 1) {
       if (normalize(expanded[i]) === normalize(query)) continue;
       if (run.budget.left() < 2000) break;
-      var extra = requestJson(addonEndpoint(run.base, "/search", { q: expanded[i], limit: 10, type: "track" }),
+      var extra = requestJson(addonEndpoint(run.addon, "/search", { q: expanded[i], limit: 10, type: "track" }),
         EXPANDED_SEARCH_TIMEOUT_MS, run.budget);
       if (Number(extra.status) === 429 || extra.error === "budget" || extra.error === "rate-limit-local") {
         noteResult(run, "search-expanded", extra);
@@ -1111,7 +1150,7 @@
   }
 
   function fetchStream(run, trackId) {
-    var url = addonEndpoint(run.base, "/stream/" + encodePathSegment(trackId));
+    var url = addonEndpoint(run.addon, "/stream/" + encodePathSegment(trackId));
     var result = requestJsonRetry(url, STREAM_TIMEOUT_MS, run.budget, 2);
     if (!result.ok) { noteResult(run, "stream", result); return null; }
     return result.data;
@@ -1123,6 +1162,7 @@
     if (text(resolved.streamURL)) {
       return {
         url: resolved.streamURL, format: resolved.format, headers: resolved.headers,
+        manifest: resolved.manifest, quality: resolved.quality,
         codec: resolved.codec, container: resolved.container, mimeType: resolved.mimeType,
         expiresAt: resolved.expiresAt, expiresInMs: resolved.expiresInMs,
         bitDepth: resolved.bitDepth, sampleRate: resolved.sampleRate, sizeHint: resolved.sizeHint
@@ -1134,7 +1174,7 @@
   }
 
   function readyManifest(run) {
-    var info = inspectManifest(run.base, run.budget);
+    var info = inspectManifest(run.addon, run.budget);
     if (!info.manifest) {
       note(run, "manifest-" + errorLabel({ error: info.error, status: info.status }));
       return null;
@@ -1149,12 +1189,39 @@
 
     var prepared = takePreparedQueueMatch(track, run.addon);
     if (prepared) {
-      var fresh = prepared.stream && Date.now() - prepared.t < STREAM_REUSE_MS ? prepared.stream : null;
+      var age = Math.max(0, Date.now() - prepared.t);
+      var fresh = prepared.stream && age < STREAM_REUSE_MS ? prepared.stream : null;
+      if (fresh) {
+        // The stream was fetched `age` ms ago, so its own lifetime has run down by that much.
+        if (fresh.expiresInMs !== undefined) {
+          var relative = Number(fresh.expiresInMs);
+          if (isFinite(relative) && relative - age <= 0) fresh = null;
+        } else if (fresh.expiresAt !== undefined) {
+          var absolute = Number(fresh.expiresAt);
+          if (isFinite(absolute)) {
+            var absoluteMs = absolute > 0 ? (absolute < 1000000000000 ? absolute * 1000 : absolute) : 0;
+            if (absoluteMs <= Date.now()) fresh = null;
+          }
+        }
+      }
       var preparedStream = streamForResolved(run, prepared.candidate, fresh);
       var preparedAnswer = audioAnswer(track, preparedStream, prepared.candidate && prepared.candidate.format, run);
-      if (preparedAnswer) return preparedAnswer;
+      var answerExpired = false;
+      if (preparedAnswer) {
+        var fromPrepared = !!(text(prepared.candidate && prepared.candidate.streamURL) ||
+          (fresh && preparedStream === fresh));
+        if (fromPrepared && preparedStream.expiresInMs !== undefined) {
+          var supplied = Number(preparedStream.expiresInMs);
+          if (isFinite(supplied) && preparedAnswer.expiresInMs !== undefined) {
+            var remaining = Math.round(supplied - age);
+            if (remaining <= 0 && age > 0) answerExpired = true;
+            else preparedAnswer.expiresInMs = Math.max(0, remaining);
+          }
+        }
+        if (!answerExpired) return preparedAnswer;
+      }
       // The prefetched match did not work out: fall through to the normal lookup.
-      note(run, "prepared-failed");
+      note(run, answerExpired ? "prepared-expired" : "prepared-failed");
     }
 
     var resolved = resolveTrack(run, track, manifest);
@@ -1183,10 +1250,15 @@
   // Settings page: "Test add-on" buttons
   // ---------------------------------------------------------------------------
 
+  // The host abandons a setting event after 30 s, so the whole test shares one
+  // 24 s budget (manifest + resolver/search) and leaves headroom for the notify.
+  var TEST_BUDGET_MS = 24000;
+
   function testAddon(index) {
-    var base = addonBase(index);
-    if (!base) { notify("Add-on " + index + ": enter a valid HTTPS manifest URL first."); return; }
-    var info = inspectManifest(base, null, { fresh: true, timeout: TEST_TIMEOUT_MS, attempts: 3 });
+    var addon = addonConfig(index);
+    if (!addon) { notify("Add-on " + index + ": enter a valid HTTPS manifest URL first."); return; }
+    var testBudget = newBudget(TEST_BUDGET_MS);
+    var info = inspectManifest(addon, testBudget, { fresh: true, timeout: TEST_TIMEOUT_MS, attempts: 3 });
     var manifest = info.manifest;
     if (!manifest) {
       notify("Add-on " + index + ": " + connectionFailure("manifest", info) + ".");
@@ -1198,7 +1270,7 @@
     // a resolver failure behind a second /search failure: playback tries
     // /resolve first as well, so its status is the useful diagnostic.
     if (hasResource(manifest.resources, "resolve")) {
-      var resolved = requestJsonRetry(addonEndpoint(base, "/resolve", {
+      var resolved = requestJsonRetry(addonEndpoint(addon, "/resolve", {
         isrc: "QM24S2003584",
         title: "I'm God",
         artist: "Clams Casino",
@@ -1207,7 +1279,7 @@
         exactQuality: false,
         hideExplicit: false,
         coverQuality: 1024
-      }), TEST_TIMEOUT_MS, null, 3);
+      }), TEST_TIMEOUT_MS, testBudget, 3);
       if (resolved && resolved.ok) {
         var item = resolved.data && resolved.data.item;
         notify(name + ": resolve endpoint responded" +
@@ -1224,9 +1296,9 @@
       notify(name + ": manifest is valid; no search or resolve resource to test.");
       return;
     }
-    var result = requestJsonRetry(addonEndpoint(base, "/search", {
+    var result = requestJsonRetry(addonEndpoint(addon, "/search", {
       q: TEST_QUERY, limit: 5, type: "track"
-    }), TEST_TIMEOUT_MS, null, 3);
+    }), TEST_TIMEOUT_MS, testBudget, 3);
     if (!result || !result.ok) {
       notify(name + ": manifest OK, but " + connectionFailure("search", result) + " (search endpoint).");
       return;
@@ -1247,7 +1319,7 @@
     }
     var uncached = [];
     for (var i = 0; i < addons.length; i += 1) {
-      var cached = cachedManifestInfo(addons[i].base);
+      var cached = cachedManifestInfo(addons[i]);
       if (cached && cached.manifest) return { live: true };
       uncached.push(addons[i]);
     }
@@ -1257,12 +1329,12 @@
       for (var start = 0; start < uncached.length && budget.left() >= MIN_REQUEST_MS; start += 4) {
         var group = uncached.slice(start, start + 4);
         var results = httpBatchJson(group.map(function (addon) {
-          return addonEndpoint(addon.base, "/manifest.json");
+          return addonEndpoint(addon, "/manifest.json");
         }), STATUS_TIMEOUT_MS, budget);
         var live = false;
         for (var g = 0; g < group.length; g += 1) {
           var info = manifestInfoFromResult(results[g]);
-          cacheManifestInfo(group[g].base, results[g], info);
+          cacheManifestInfo(group[g], results[g], info);
           if (results[g] && results[g].error !== "budget" && results[g].error !== "rate-limit-local") probed += 1;
           if (info.manifest) live = true;
         }
@@ -1270,11 +1342,12 @@
       }
     } else {
       for (var s = 0; s < uncached.length && budget.left() >= MIN_REQUEST_MS; s += 1) {
-        var single = inspectManifest(uncached[s].base, budget, { fresh: true, timeout: STATUS_TIMEOUT_MS, attempts: 1 });
+        var single = inspectManifest(uncached[s], budget, { fresh: true, timeout: STATUS_TIMEOUT_MS, attempts: 1 });
         if (single.manifest) return { live: true };
         if (single.error !== "budget" && single.error !== "rate-limit-local") probed += 1;
       }
-    }    // Nothing could be probed (no time or request budget): that proves nothing,
+    }
+    // Nothing could be probed (no time or request budget): that proves nothing,
     // so give no answer and the extension stays in use.
     if (!probed) return null;
     return { live: false, detail: "No configured Eclipse add-on is responding. Test each add-on in settings." };
