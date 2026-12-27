@@ -1,8 +1,8 @@
 {
   "id": "io.github.frasersimpson126.streambridge",
   "name": "Stream Bridge",
-  "version": "1.7.6",
-  "versionCode": 20,
+  "version": "1.7.7",
+  "versionCode": 21,
   "apiVersion": 1,
   "author": "Fraser Simpson",
   "description": "Stream and download tracks through Eclipse Music add-ons",
@@ -21,10 +21,6 @@
     {
       "name": "settings.page",
       "why": "Lets you configure"
-    },
-    {
-      "name": "playback.events",
-      "why": "Prepares upcoming queue tracks automatically."
     },
     {
       "name": "notify",
