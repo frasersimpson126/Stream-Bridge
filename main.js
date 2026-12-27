@@ -44,14 +44,14 @@
   // a burst of prefetching can never make the real playback lookup fail.
   var RATE_WINDOW_MS = 60000;
   var RATE_SOFT_LIMIT = 100;
-  var PREFETCH_MAX_WINDOW = 50;
+  var PREFETCH_MAX_WINDOW = 40;
   var EXTRA_CANDIDATE_MAX_WINDOW = 60;
 
   var MANIFEST_TTL_MS = 10 * 60 * 1000;
   var MANIFEST_NEGATIVE_TTL_MS = 45 * 1000;
   var PREPARED_MAX_AGE_MS = 15 * 60 * 1000;
   var STREAM_REUSE_MS = 120 * 1000;
-  var PREFETCH_MAX_TRACKS = 2;
+  var PREFETCH_MAX_TRACKS = 1;
 
   // Duration windows (candidate length minus requested length). Orpheon rejects
   // downloads more than 5 s shorter or 15 s longer than the song; the long side
@@ -765,6 +765,7 @@
   // ---------------------------------------------------------------------------
 
   var preparedQueueMatches = {};
+  var activePlaybackLookups = 0;
 
   function queueTrack(item) {
     if (!item || !item.uri) return null;
@@ -784,7 +785,8 @@
   // stream endpoints. Best effort: it stays small and quiet so it can never use
   // up the request budget that real playback needs.
   function prepareUpcomingQueue(nextItems) {
-    if (!featureAvailable("http.all")) return;
+    // Playback always wins. Queue preparation is best-effort and may be skipped.
+    if (activePlaybackLookups > 0 || !featureAvailable("http.all")) return;
     var raw = Array.isArray(nextItems) ? nextItems : [];
     var tracks = [];
     var seen = {};
@@ -812,7 +814,6 @@
         return addonEndpoint(addon, "/search", { q: track.artist + " " + track.title, limit: 10, type: "track" });
       });
       var responses = httpBatchJsonChunked(urls, PREFETCH_TIMEOUT_MS, budget);
-      var matched = [];
       var remain = [];
       for (var j = 0; j < pending.length; j += 1) {
         var response = responses[j];
@@ -823,20 +824,10 @@
         if (!candidate) { remain.push(pending[j]); continue; }
         var entry = { addonIndex: addon.index, id: text(candidate.id), candidate: candidate, stream: null, t: Date.now() };
         preparedQueueMatches[pending[j].uri] = entry;
-        matched.push(entry);
       }
+      // Do not call /stream here. Some providers start expensive cache work
+      // when that endpoint is requested. Fetch it only from audio-source.
       pending = remain;
-
-      var needStream = matched.filter(function (entry) { return !text(entry.candidate.streamURL); });
-      var streamResponses = httpBatchJsonChunked(needStream.map(function (entry) {
-        return addonEndpoint(addon, "/stream/" + encodePathSegment(entry.id));
-      }), PREFETCH_TIMEOUT_MS, budget);
-      needStream.forEach(function (entry, k) {
-        if (streamResponses[k] && streamResponses[k].ok) {
-          entry.stream = streamResponses[k].data;
-          entry.t = Date.now();
-        }
-      });
     }
   }
 
@@ -1386,6 +1377,7 @@
   });
 
   myspoti.provide("audio-source", function (track) {
+    activePlaybackLookups += 1;
     try {
       if (!track || !text(track.title) || !artistName(track)) return null;
       var addons = configuredAddons();
@@ -1403,6 +1395,8 @@
     } catch (error) {
       try { myspoti.log("Stream Bridge: all configured add-ons failed to resolve this track."); } catch (ignored) {}
       return null;
+    } finally {
+      activePlaybackLookups = Math.max(0, activePlaybackLookups - 1);
     }
   });
 
