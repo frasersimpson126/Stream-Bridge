@@ -10,7 +10,7 @@ Orpheon audio-source and download-source extension that bridges up to five Eclip
 - Add-ons are tried in order (Add-on 1 first); if one has no match or no direct stream, the next is tried.
 - Per add-on: ISRC resolution, then the identity resolver, then search, depending on what its manifest advertises.
 - Playback and downloads. Downloads return direct FLAC, M4A or MP3 files (or a FLAC DASH manifest) from up to three add-ons, ordered by the quality Orpheon asked for.
-- Reports add-on health to Orpheon, caches manifests, and matches the next queued song without requesting its stream until playback needs it.
+- Reports add-on health to Orpheon and caches manifests.
 - URLs, tokens and track details are never logged.
 
 ## Configure
@@ -32,7 +32,6 @@ Changing a URL or switch clears its cached data.
 ## Limits
 
 - Each lookup has a time budget (9 s when a song is about to play, 15 s when asked ahead, 26 s for downloads). Earlier add-ons get the larger share.
-- Queue preparation matches at most one upcoming track and never calls `/stream/{id}`; the stream is fetched only when playback requests it. Prefetch pauses during active playback lookups and stops once the rolling request count exceeds 40, preserving capacity for playback.
 - Timeouts and `429`s are not retried. Stream Bridge stays under Orpheon's 120 requests a minute.
 - Add-ons must be reachable over public HTTPS and return direct audio URLs. No cookies, redirects, localhost/LAN, HLS, or format conversion.
 - Requests use a browser User-Agent because some add-ons block unknown agents.
@@ -49,7 +48,7 @@ myspoti-ext check .
 myspoti-ext pack .
 ```
 
-The manifest needs `audio.source`, `download.source`, `network` and `settings.page`. Queue prefetch needs the action for the `queue` event; without it the extension still loads and skips prefetch. An optional `clear_cache` button setting clears all caches.
+The manifest needs `audio.source`, `download.source`, `network` and `settings.page`.
 
 ## API references
 
