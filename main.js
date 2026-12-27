@@ -781,9 +781,8 @@
     };
   }
 
-  // Looks up the next one or two songs on the preferred add-ons and warms their
-  // stream endpoints. Best effort: it stays small and quiet so it can never use
-  // up the request budget that real playback needs.
+  // Matches the next queued song on the preferred add-ons without requesting
+  // its stream. Best effort: playback keeps priority over this lookup.
   function prepareUpcomingQueue(nextItems) {
     // Playback always wins. Queue preparation is best-effort and may be skipped.
     if (activePlaybackLookups > 0 || !featureAvailable("http.all")) return;
@@ -1147,8 +1146,8 @@
     return result.data;
   }
 
-  // A direct streamURL on the matched item wins; then a stream fetched ahead of
-  // time (if still fresh); then a stream request.
+  // A direct streamURL on the matched item wins; otherwise reuse a valid
+  // prepared stream if one exists, then request the stream for active playback.
   function streamForResolved(run, resolved, prefetchedStream) {
     if (text(resolved.streamURL)) {
       return {
