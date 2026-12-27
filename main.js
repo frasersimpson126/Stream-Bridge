@@ -24,7 +24,6 @@
   var SEARCH_TIMEOUT_MS = 4500;
   var EXPANDED_SEARCH_TIMEOUT_MS = 2500;
   var STREAM_TIMEOUT_MS = 8000;
-  var PREFETCH_TIMEOUT_MS = 1500;
   var TEST_TIMEOUT_MS = 9000;
 
   // Whole-hook budgets. Every request inside a hook is cut to what is left of
@@ -34,7 +33,6 @@
   var AUDIO_NOW_BUDGET_MS = 14500;
   var AUDIO_AHEAD_BUDGET_MS = 14500;
   var DOWNLOAD_BUDGET_MS = 26000;     // the host stops a download hook at 30 s
-  var PREFETCH_BUDGET_MS = 4000;
   var EXTRA_CANDIDATE_MIN_LEFT_MS = 6000;
   var EXTRA_PROVIDER_BUDGET_MS = 6000;
   var MIN_PROVIDER_SHARE_MS = 2000;
@@ -44,14 +42,10 @@
   // a burst of prefetching can never make the real playback lookup fail.
   var RATE_WINDOW_MS = 60000;
   var RATE_SOFT_LIMIT = 100;
-  var PREFETCH_MAX_WINDOW = 40;
   var EXTRA_CANDIDATE_MAX_WINDOW = 60;
 
   var MANIFEST_TTL_MS = 10 * 60 * 1000;
   var MANIFEST_NEGATIVE_TTL_MS = 45 * 1000;
-  var PREPARED_MAX_AGE_MS = 15 * 60 * 1000;
-  var STREAM_REUSE_MS = 120 * 1000;
-  var PREFETCH_MAX_TRACKS = 1;
 
   // Duration windows (candidate length minus requested length). Orpheon rejects
   // downloads more than 5 s shorter or 15 s longer than the song; the long side
@@ -761,86 +755,6 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Upcoming-queue prefetch
-  // ---------------------------------------------------------------------------
-
-  var preparedQueueMatches = {};
-  var activePlaybackLookups = 0;
-
-  function queueTrack(item) {
-    if (!item || !item.uri) return null;
-    var title = text(item.title || item.name);
-    var artists = Array.isArray(item.artists) ? item.artists : [];
-    var names = artists.map(function (a) { return text(a && (a.name || a)); }).filter(function (v) { return !!v; });
-    var artist = text(item.artist) || (names.length ? names[0] : "");
-    if (!title || !artist) return null;
-    if (!names.length) names = [artist];
-    return {
-      uri: text(item.uri), title: title, artist: artist, artists: names,
-      durationMs: Number(item.durationMs) || 0, isrc: text(item.isrc), album: item.album || ""
-    };
-  }
-
-  // Matches the next queued song on the preferred add-ons without requesting
-  // its stream. Best effort: playback keeps priority over this lookup.
-  function prepareUpcomingQueue(nextItems) {
-    // Playback always wins. Queue preparation is best-effort and may be skipped.
-    if (activePlaybackLookups > 0 || !featureAvailable("http.all")) return;
-    var raw = Array.isArray(nextItems) ? nextItems : [];
-    var tracks = [];
-    var seen = {};
-    for (var i = 0; i < raw.length && tracks.length < PREFETCH_MAX_TRACKS; i += 1) {
-      var t = queueTrack(raw[i]);
-      if (!t || seen[t.uri]) continue;
-      seen[t.uri] = true;
-      tracks.push(t);
-    }
-    var previous = preparedQueueMatches;
-    preparedQueueMatches = {};
-    tracks.forEach(function (track) {
-      if (previous[track.uri]) preparedQueueMatches[track.uri] = previous[track.uri];
-    });
-    var pending = tracks.filter(function (track) { return !preparedQueueMatches[track.uri]; });
-    if (!pending.length || requestsInWindow() > PREFETCH_MAX_WINDOW) return;
-
-    var budget = newBudget(PREFETCH_BUDGET_MS);
-    var addons = configuredAddons();
-    for (var ai = 0; ai < addons.length && pending.length && budget.left() >= 2000; ai += 1) {
-      var addon = addons[ai];
-      var info = inspectManifest(addon, budget, { attempts: 1 });
-      if (!info.manifest || !hasResource(info.manifest.resources, "search")) continue;
-      var urls = pending.map(function (track) {
-        return addonEndpoint(addon, "/search", { q: track.artist + " " + track.title, limit: 10, type: "track" });
-      });
-      var responses = httpBatchJsonChunked(urls, PREFETCH_TIMEOUT_MS, budget);
-      var remain = [];
-      for (var j = 0; j < pending.length; j += 1) {
-        var response = responses[j];
-        // The add-on itself failed: leave the song to the normal lookup at play
-        // time instead of spending more requests on lower-priority add-ons.
-        if (!response || !response.ok) continue;
-        var candidate = selectFromSearch(pending[j], trackArrays(response.data));
-        if (!candidate) { remain.push(pending[j]); continue; }
-        var entry = { addonIndex: addon.index, id: text(candidate.id), candidate: candidate, stream: null, t: Date.now() };
-        preparedQueueMatches[pending[j].uri] = entry;
-      }
-      // Do not call /stream here. Some providers start expensive cache work
-      // when that endpoint is requested. Fetch it only from audio-source.
-      pending = remain;
-    }
-  }
-
-  function takePreparedQueueMatch(track, addon) {
-    var uri = text(track && track.uri);
-    var entry = uri && preparedQueueMatches[uri];
-    if (!entry) return null;
-    if (Date.now() - entry.t > PREPARED_MAX_AGE_MS) { delete preparedQueueMatches[uri]; return null; }
-    if (entry.addonIndex !== addon.index) return null;
-    delete preparedQueueMatches[uri];
-    return entry;
-  }
-
-  // ---------------------------------------------------------------------------
   // Audio / download answers
   // ---------------------------------------------------------------------------
 
@@ -1177,43 +1091,6 @@
     var manifest = readyManifest(run);
     if (!manifest) return null;
 
-    var prepared = takePreparedQueueMatch(track, run.addon);
-    if (prepared) {
-      var age = Math.max(0, Date.now() - prepared.t);
-      var fresh = prepared.stream && age < STREAM_REUSE_MS ? prepared.stream : null;
-      if (fresh) {
-        // The stream was fetched `age` ms ago, so its own lifetime has run down by that much.
-        if (fresh.expiresInMs !== undefined) {
-          var relative = Number(fresh.expiresInMs);
-          if (isFinite(relative) && relative - age <= 0) fresh = null;
-        } else if (fresh.expiresAt !== undefined) {
-          var absolute = Number(fresh.expiresAt);
-          if (isFinite(absolute)) {
-            var absoluteMs = absolute > 0 ? (absolute < 1000000000000 ? absolute * 1000 : absolute) : 0;
-            if (absoluteMs <= Date.now()) fresh = null;
-          }
-        }
-      }
-      var preparedStream = streamForResolved(run, prepared.candidate, fresh);
-      var preparedAnswer = audioAnswer(track, preparedStream, prepared.candidate && prepared.candidate.format, run);
-      var answerExpired = false;
-      if (preparedAnswer) {
-        var fromPrepared = !!(text(prepared.candidate && prepared.candidate.streamURL) ||
-          (fresh && preparedStream === fresh));
-        if (fromPrepared && preparedStream.expiresInMs !== undefined) {
-          var supplied = Number(preparedStream.expiresInMs);
-          if (isFinite(supplied) && preparedAnswer.expiresInMs !== undefined) {
-            var remaining = Math.round(supplied - age);
-            if (remaining <= 0 && age > 0) answerExpired = true;
-            else preparedAnswer.expiresInMs = Math.max(0, remaining);
-          }
-        }
-        if (!answerExpired) return preparedAnswer;
-      }
-      // The prefetched match did not work out: fall through to the normal lookup.
-      note(run, answerExpired ? "prepared-expired" : "prepared-failed");
-    }
-
     var resolved = resolveTrack(run, track, manifest);
     if (!resolved) return null;
     var stream = streamForResolved(run, resolved, null);
@@ -1376,7 +1253,6 @@
   });
 
   myspoti.provide("audio-source", function (track) {
-    activePlaybackLookups += 1;
     try {
       if (!track || !text(track.title) || !artistName(track)) return null;
       var addons = configuredAddons();
@@ -1394,20 +1270,8 @@
     } catch (error) {
       try { myspoti.log("Stream Bridge: all configured add-ons failed to resolve this track."); } catch (ignored) {}
       return null;
-    } finally {
-      activePlaybackLookups = Math.max(0, activePlaybackLookups - 1);
     }
   });
-
-  // Both listeners are guarded: a host without the "queue" event, or a manifest
-  // without the matching action, must not stop the extension from loading.
-  try {
-    myspoti.on("queue", function (event) {
-      try { prepareUpcomingQueue(event && event.next); } catch (ignored) {}
-    });
-  } catch (ignored) {
-    try { myspoti.log("Stream Bridge: queue prefetch is not available in this app."); } catch (ignoredLog) {}
-  }
 
   try {
     myspoti.on("setting", function (event) {
@@ -1424,7 +1288,6 @@
       // A changed URL or switch: forget what was cached for the old value.
       if (/^addon_\d+_(?:url|enabled)$/.test(key)) {
         manifestCache = {};
-        preparedQueueMatches = {};
       }
     });
   } catch (ignored) {
